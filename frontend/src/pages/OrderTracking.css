@@ -54,6 +54,52 @@
   margin: 0 0 0.5rem;
 }
 
+/* The orders of one checkout: a single framed block, each order headed by a tan
+   "Order 1 of 2" bar, with no gap between one order and the next. */
+.order-tracking-set {
+  border: 3px solid #3d2b1f;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.order-tracking-set-member + .order-tracking-set-member {
+  border-top: 3px solid #3d2b1f;
+}
+
+.order-tracking-set .order-tracking-set-header {
+  align-items: center;
+  padding: 0.5rem 0.75rem;
+  background: #f4e9d8;
+}
+
+.order-tracking-set .order-tracking-set-header .order-tracking-placed-at {
+  margin: 0;
+}
+
+.order-tracking-set .order-tracking-set-header .order-tracking-refund-btn {
+  margin: 0;
+}
+
+/* The block already draws the outer frame, so the tables don't double it. */
+.order-tracking-set .order-tracking-table {
+  border-style: hidden;
+}
+
+.order-tracking-set .order-tracking-set-header + .order-tracking-table {
+  border-top: 1px solid #3d2b1f;
+}
+
+/* A finished order's dates, between its bar and its table. */
+.order-tracking-set .order-tracking-timeline {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  max-width: 24rem;
+}
+
+.order-tracking-set .order-tracking-timeline + .order-tracking-table {
+  border-top: 1px solid #3d2b1f;
+}
+
 .order-tracking-order-header {
   display: flex;
   align-items: flex-start;

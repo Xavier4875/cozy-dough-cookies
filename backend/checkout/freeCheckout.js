@@ -5,6 +5,7 @@ import {
   InsufficientPointsError,
 } from '../db/ordersRepo.js';
 import { allocateSpentPoints } from '../rewards/points.js';
+import { orderSetFields } from './orderSet.js';
 
 // A checkout whose every item is redeemed with reward points costs $0, so there
 // is no Stripe payment behind it. Stripe's payment id is what normally makes a
@@ -28,12 +29,14 @@ export function buildFreeOrderRecords({
   now = new Date(),
 }) {
   const spentShares = allocateSpentPoints(resolvedRedemptions, cart.orders.length);
+  // Includes the customer, so one customer's key can never collide with — or be
+  // used to probe — another's.
+  const orderIds = cart.orders.map((_, index) => deterministicOrderId(`free:${user.customerId}:${checkoutKey}`, index));
   return cart.orders.map((order, index) => {
     const { items, total } = order.toJSON();
     return {
-      // Includes the customer, so one customer's key can never collide with —
-      // or be used to probe — another's.
-      orderId: deterministicOrderId(`free:${user.customerId}:${checkoutKey}`, index),
+      orderId: orderIds[index],
+      ...orderSetFields(orderIds, index),
       status: 'placed',
       items,
       subtotal: total,

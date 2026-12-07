@@ -34,6 +34,8 @@ import { buildReceiptEmail } from '../email/receipt.js';
 import { buildStatusChangeEmail, buildRefundEmail, buildPickupTimeEmail } from '../email/orderStatusEmail.js';
 import { normalizeTrackingNumber } from '../shipping/tracking.js';
 import { buildFreeOrderRecords, CHECKOUT_KEY_RE } from '../checkout/freeCheckout.js';
+import { orderSetFields, missingSetMemberIds } from '../checkout/orderSet.js';
+import { groupIntoOrderSets, openOrderSets, orderSetLabel } from '../../frontend/src/orderSets.js';
 // A plain helper from the website's code (no React, no imports), tested here with the rest.
 import { buildBillingDetails } from '../../frontend/src/stripe/billingDetails.js';
 import { PAYMENT_ELEMENT_OPTIONS } from '../../frontend/src/stripe/paymentElementOptions.js';
@@ -1150,6 +1152,43 @@ describe('Christmas sale', () => {
       assert.equal(order.total, 20);
       assert.equal(order.toJSON().items[0].price, 10);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Orders placed together (checkout/orderSet.js and the staff screen's frontend/src/orderSets.js)
+// ---------------------------------------------------------------------------
+
+describe('Orders placed together', () => {
+  const ids = ['a', 'b', 'c'];
+  const member = (i, status = 'placed') => ({ orderId: ids[i], status, ...orderSetFields(ids, i) });
+  const alone = (orderId, status = 'placed') => ({ orderId, status });
+  const shape = (sets) => sets.map((set) => set.orders.map((o) => o.orderId));
+
+  it('numbers each order of a set from 1, and marks a single order not at all', () => {
+    assert.deepEqual(member(1).checkout, { number: 2, orderIds: ids });
+    assert.deepEqual(orderSetFields(['only'], 0), {});
+  });
+
+  it('knows which orders of a set are missing from a list', () => {
+    assert.deepEqual(missingSetMemberIds([member(1), alone('x')]), ['a', 'c']);
+    assert.deepEqual(missingSetMemberIds([member(0), member(1), member(2), alone('x')]), []);
+  });
+
+  it('puts a set together in number order, where its first listed order was', () => {
+    const sets = groupIntoOrderSets([alone('x'), member(2), alone('y'), member(0), member(1)]);
+    assert.deepEqual(shape(sets), [['x'], ['a', 'b', 'c'], ['y']]);
+  });
+
+  it('names each order by its place in the set', () => {
+    assert.equal(orderSetLabel(member(2)), 'Order 3 of 3');
+    assert.equal(orderSetLabel(alone('x')), '');
+  });
+
+  it('keeps a set in the active queue until every order in it is finished', () => {
+    const open = openOrderSets([member(0, 'completed'), member(1, 'ready'), member(2, 'canceled')]);
+    assert.deepEqual(shape(open), [['a', 'b', 'c']]);
+    assert.deepEqual(openOrderSets([member(0, 'completed'), member(1, 'canceled'), alone('x', 'completed')]), []);
   });
 });
 

@@ -52,6 +52,7 @@ import { REWARDS_CATALOG, getReward } from './rewards/catalog.js';
 import { allocateEarnedPoints, allocateSpentPoints, pointsToReverse } from './rewards/points.js';
 import { minimumOrderError, rewardsBalanceError } from './checkout/rules.js';
 import { placeFreeOrders } from './checkout/freeCheckout.js';
+import { orderSetFields, missingSetMemberIds } from './checkout/orderSet.js';
 import { PICKUP_NOTICE_VERSION } from './pickup/notice.js';
 import { validateAddress } from './shipping/usps.js';
 import { normalizeTrackingNumber } from './shipping/tracking.js';
@@ -972,6 +973,7 @@ app.post('/api/checkout', optionalAuth, async (req, res) => {
   // written with the order, and corrected below if the points then fail to.
   const earnedShares = req.user ? allocateEarnedPoints(cart.orders.map((o) => o.total), cart.grandTotal) : [];
   const spentShares = req.user ? allocateSpentPoints(resolvedRedemptions, cart.orders.length) : [];
+  const orderIds = cart.orders.map((_, index) => deterministicOrderId(paymentIntentId, index));
   const persistedOrders = [];
   try {
     for (const [index, order] of cart.orders.entries()) {
@@ -979,7 +981,8 @@ app.post('/api/checkout', optionalAuth, async (req, res) => {
       const shippingFee = fulfillment.method === 'shipping' ? order.shippingFee : 0;
       const createdAt = new Date().toISOString();
       const record = {
-        orderId: deterministicOrderId(paymentIntentId, index),
+        orderId: orderIds[index],
+        ...orderSetFields(orderIds, index),
         status: 'placed',
         items,
         subtotal,
@@ -1113,12 +1116,17 @@ app.get('/api/orders/mine', requireAuth, requireActiveCustomer, async (req, res)
 });
 
 // Staff's fulfillment queue — every order not yet completed (placed,
-// confirmed, or ready), across every customer and guest. Registered before
-// /api/orders/:id for the same reason as /api/orders/mine above.
+// confirmed, or ready), across every customer and guest. A finished order
+// (picked up, delivered or canceled) is included too while another order from
+// the same checkout is still open, so the screen keeps the set together (see
+// checkout/orderSet.js). Registered before /api/orders/:id for the same reason
+// as /api/orders/mine above.
 app.get('/api/orders/active', requireAuth, requireActiveCustomer, requireStaff, async (req, res) => {
   try {
-    const orders = await queryActiveOrders();
-    res.json({ orders });
+    const open = await queryActiveOrders();
+    // An id with no order behind it (a checkout that failed partway) is dropped.
+    const finished = (await Promise.all(missingSetMemberIds(open).map(getOrderById))).filter(Boolean);
+    res.json({ orders: [...open, ...finished] });
   } catch (err) {
     console.error('Failed to fetch active orders:', err);
     res.status(500).json({ error: 'Failed to fetch active orders.' });

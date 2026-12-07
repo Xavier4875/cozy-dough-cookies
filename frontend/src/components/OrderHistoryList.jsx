@@ -3,6 +3,7 @@ import RewardTag from './RewardTag.jsx';
 import { sizeLabelWithMarker, isRewardItem, itemPriceText } from '../constants.js';
 import { isRefundedAfterPickup } from '../orderRefund.js';
 import { uspsTrackingUrl } from '../tracking.js';
+import { groupIntoOrderSets, isOpenSet, orderSetLabel } from '../orderSets.js';
 import './OrderHistoryList.css';
 
 function formatOrderDate(isoString) {
@@ -102,9 +103,15 @@ function statusBadgePrefix(status) {
 }
 
 function OrderCard({ order }) {
+  // In a set the date is printed once, above the block, so each card is headed by its place instead.
+  const setLabel = orderSetLabel(order);
   return (
     <div className="receipt-order">
-      <p className="receipt-order-date">{formatOrderDate(order.createdAt)}</p>
+      {setLabel ? (
+        <p className="receipt-set-header">{setLabel}</p>
+      ) : (
+        <p className="receipt-order-date">{formatOrderDate(order.createdAt)}</p>
+      )}
       <p className="receipt-order-title">
         <span className="order-id">#{order.orderId}</span> —{' '}
         <span className={'order-status-badge ' + statusBadgeClass(order.status)}>
@@ -185,12 +192,24 @@ function OrderCard({ order }) {
   );
 }
 
-// An order is "active" until it reaches one of the two terminal statuses
-// staff can put it in (Order Tracking's completed/canceled) — same split as
-// staff's Active/Recent tabs, just scoped to whichever order set the caller
-// passed in, and, unlike Recent Orders, with no 7-day window: the full
-// history stays visible under Past Orders indefinitely.
-const PAST_STATUSES = ['completed', 'canceled'];
+// One entry in the list: a single order, or all the orders of one checkout
+// joined into one block, each with its own status.
+function OrderEntry({ orders }) {
+  const [first] = orders;
+  if (!first.checkout) return <OrderCard order={first} />;
+  return (
+    <div className="receipt-set">
+      <p className="receipt-order-date">
+        {formatOrderDate(first.createdAt)} · {first.checkout.orderIds.length} orders from one checkout
+      </p>
+      <div className="receipt-set-box">
+        {orders.map((order) => (
+          <OrderCard key={order.orderId} order={order} />
+        ))}
+      </div>
+    </div>
+  );
+}
 
 // The order list + Active/Past tab switcher shared by the customer-facing
 // My Orders page (OrderHistory.jsx) and staff's Past Orders lookup
@@ -199,9 +218,11 @@ const PAST_STATUSES = ['completed', 'canceled'];
 function OrderHistoryList({ orders, loading }) {
   const [tab, setTab] = useState('active');
 
-  const visibleOrders = orders.filter((order) =>
-    tab === 'active' ? !PAST_STATUSES.includes(order.status) : PAST_STATUSES.includes(order.status)
-  );
+  // An order is "active" until staff mark it picked up/delivered or canceled it;
+  // a set of orders stays active until all of them are, so it never splits across
+  // the two tabs (the same rule as staff's Active Orders). Unlike Recent Orders
+  // there is no 7-day window: the full history stays under Past Orders.
+  const visibleSets = groupIntoOrderSets(orders).filter((set) => isOpenSet(set) === (tab === 'active'));
 
   return (
     <>
@@ -224,10 +245,10 @@ function OrderHistoryList({ orders, loading }) {
 
       {loading ? (
         <p className="empty-cart">Loading...</p>
-      ) : visibleOrders.length === 0 ? (
+      ) : visibleSets.length === 0 ? (
         <p className="empty-cart">{tab === 'active' ? 'No active orders.' : 'No past orders yet.'}</p>
       ) : (
-        visibleOrders.map((order) => <OrderCard key={order.orderId} order={order} />)
+        visibleSets.map((set) => <OrderEntry key={set.key} orders={set.orders} />)
       )}
     </>
   );

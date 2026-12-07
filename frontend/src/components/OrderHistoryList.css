@@ -81,6 +81,49 @@
   margin: 0 0 0.5rem;
 }
 
+/* The orders of one checkout: one framed block, each order headed by a tan
+   "Order 1 of 2" bar, matching staff's Order Tracking. The wrapper carries the
+   divider that separates it from the next order. */
+.receipt-set {
+  padding-bottom: 1.25rem;
+  margin-bottom: 1.25rem;
+  border-bottom: 3px solid #3d2b1f;
+}
+
+.receipt-set:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+  margin-bottom: 0;
+}
+
+.receipt-set-box {
+  border: 3px solid #3d2b1f;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.receipt-set-box .receipt-order,
+.receipt-set-box .receipt-order:last-child {
+  margin: 0;
+  padding: 0 0.75rem 0.75rem;
+}
+
+.receipt-set-box .receipt-order + .receipt-order {
+  border-top: 3px solid #3d2b1f;
+}
+
+.receipt-set-box .receipt-order {
+  border-bottom: none;
+}
+
+.receipt-set-header {
+  margin: 0 -0.75rem 0.6rem;
+  padding: 0.5rem 0.75rem;
+  background: #f4e9d8;
+  font-weight: 700;
+  color: #3d2b1f;
+}
+
 /* A tracking number is one long unbroken string: let it wrap on a narrow phone. */
 .receipt-order-tracking a {
   overflow-wrap: anywhere;

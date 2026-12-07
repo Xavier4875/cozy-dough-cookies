@@ -14,6 +14,7 @@ import {
 } from '../constants.js';
 import { describePaymentMethod } from '../paymentMethod.js';
 import { uspsTrackingUrl } from '../tracking.js';
+import { isFinishedOrder, groupIntoOrderSets, openOrderSets, orderSetLabel } from '../orderSets.js';
 import {
   canRefundRecentOrder,
   isRefundedAfterPickup,
@@ -613,7 +614,7 @@ function CancelOrderModal({ order, isSaving, error, onConfirm, onClose }) {
   return (
     <div className="cancel-order-overlay" onClick={onClose}>
       <div className="cancel-order-modal" onClick={(e) => e.stopPropagation()}>
-        <h2>Cancel Order</h2>
+        <h2>Cancel {orderSetLabel(order) || 'Order'}</h2>
         {step === 'warn' ? (
           <>
             <p>
@@ -720,7 +721,7 @@ function RefundOrderModal({ order, isSaving, error, onConfirm, onClose }) {
   return (
     <div className="cancel-order-overlay" onClick={onClose}>
       <div className="cancel-order-modal" onClick={(e) => e.stopPropagation()}>
-        <h2>Refund Order</h2>
+        <h2>Refund {orderSetLabel(order) || 'Order'}</h2>
         {step === 'warn' ? (
           <>
             <p>
@@ -779,13 +780,21 @@ function RefundOrderModal({ order, isSaving, error, onConfirm, onClose }) {
   );
 }
 
+// Orders from one checkout are drawn as one connected block (see OrderSet),
+// each headed by its place in the set instead of its own "Placed" line.
 function OrderTable({ order, pickupCellProps = {}, statusCellProps = {}, readOnly = false, onCancel, onRefund }) {
+  const setLabel = orderSetLabel(order);
   return (
     <>
-      <div className="order-tracking-order-header">
-        <p className="order-tracking-placed-at">Placed: {formatOrderDate(order.createdAt)}</p>
+      <div className={'order-tracking-order-header' + (setLabel ? ' order-tracking-set-header' : '')}>
+        <p className="order-tracking-placed-at">{setLabel || `Placed: ${formatOrderDate(order.createdAt)}`}</p>
         {onCancel && (
-          <button type="button" className="order-tracking-cancel-btn" onClick={onCancel} aria-label="Cancel order">
+          <button
+            type="button"
+            className="order-tracking-cancel-btn"
+            onClick={onCancel}
+            aria-label={setLabel ? `Cancel ${setLabel}` : 'Cancel order'}
+          >
             ✕
           </button>
         )}
@@ -878,6 +887,33 @@ function OrderTable({ order, pickupCellProps = {}, statusCellProps = {}, readOnl
         </tbody>
       </table>
     </>
+  );
+}
+
+// One entry in the Active or Recent list: a single order, or all the orders of
+// one checkout joined together. `renderOrder` draws one order's table, so each
+// keeps its own status, buttons and pickup time.
+function OrderSet({ orders, renderOrder }) {
+  const [first] = orders;
+  return (
+    <div className="order-tracking-order">
+      {first.checkout ? (
+        <>
+          <p className="order-tracking-placed-at">
+            Placed: {formatOrderDate(first.createdAt)} · {first.checkout.orderIds.length} orders from one checkout
+          </p>
+          <div className="order-tracking-set">
+            {orders.map((order) => (
+              <div key={order.orderId} className="order-tracking-set-member">
+                {renderOrder(order)}
+              </div>
+            ))}
+          </div>
+        </>
+      ) : (
+        renderOrder(first)
+      )}
+    </div>
   );
 }
 
@@ -1195,8 +1231,9 @@ function OrderTracking() {
   }
 
   // The one remaining one-way action — marking a ready order picked
-  // up/delivered. Removes it from Active Orders immediately; it'll show up
-  // under Recent Orders next time that tab is (re-)opened.
+  // up/delivered. It leaves Active Orders immediately, unless another order from
+  // the same checkout is still open: then it stays beside it, marked done (see
+  // openOrderSets). It shows up under Recent Orders next time that tab is opened.
   async function handleComplete(orderId) {
     setSavingOrderId(orderId);
     setErrorsByOrderId((prev) => ({ ...prev, [orderId]: '' }));
@@ -1211,7 +1248,7 @@ function OrderTracking() {
         setErrorsByOrderId((prev) => ({ ...prev, [orderId]: data.error || 'Failed to complete order.' }));
         return;
       }
-      setActiveOrders((prev) => prev.filter((o) => o.orderId !== orderId));
+      setActiveOrders((prev) => prev.map((o) => (o.orderId === orderId ? { ...o, ...data } : o)));
       setRecentOrdersFetched(false);
     } catch {
       setErrorsByOrderId((prev) => ({ ...prev, [orderId]: 'Failed to complete order.' }));
@@ -1222,8 +1259,9 @@ function OrderTracking() {
 
   // The other terminal action — stopping an order entirely, reachable from
   // any active stage (not gated to 'ready' the way handleComplete is). Same
-  // shape as handleComplete: remove from Active Orders immediately, refresh
-  // the Recent Orders cache next time that tab opens. `refund` says whether
+  // shape as handleComplete: mark it done in the list (which drops it from
+  // Active Orders unless its set is still open), and refresh the Recent Orders
+  // cache next time that tab opens. `refund` says whether
   // the customer's card is refunded; the server refunds first and, if Stripe
   // refuses, leaves the order active and answers with the reason — which the
   // dialog shows, so the order stays open for a retry.
@@ -1242,7 +1280,7 @@ function OrderTracking() {
         setErrorsByOrderId((prev) => ({ ...prev, [orderId]: data.error || 'Failed to cancel order.' }));
         return;
       }
-      setActiveOrders((prev) => prev.filter((o) => o.orderId !== orderId));
+      setActiveOrders((prev) => prev.map((o) => (o.orderId === orderId ? { ...o, ...data } : o)));
       setRecentOrdersFetched(false);
       setCancelingOrderId(null);
     } catch {
@@ -1282,6 +1320,56 @@ function OrderTracking() {
   function handleCancelEdit(orderId) {
     setEditingOrderId(null);
     setErrorsByOrderId((prev) => ({ ...prev, [orderId]: '' }));
+  }
+
+  const activeSets = openOrderSets(activeOrders);
+
+  // A finished order is only here because its set is still open: shown as done, with nothing left to click.
+  function renderActiveOrder(order) {
+    if (isFinishedOrder(order)) return <OrderTable order={order} readOnly />;
+    return (
+      <OrderTable
+        order={order}
+        pickupCellProps={{
+          isEditing: editingOrderId === order.orderId,
+          editForm,
+          onEditFormChange: setEditForm,
+          isSaving: savingOrderId === order.orderId,
+          error: errorsByOrderId[order.orderId],
+          onStartEdit: () => handleStartEdit(order),
+          onCancelEdit: () => handleCancelEdit(order.orderId),
+          onSaveEdit: () =>
+            submitPickupConfirmation(
+              order.orderId,
+              editForm.pickupDate,
+              editForm.pickupTime,
+              editForm.note,
+              order.items.some((item) => dietaryMarker(item.type))
+            ),
+        }}
+        statusCellProps={{
+          isSaving: savingOrderId === order.orderId,
+          error: errorsByOrderId[order.orderId],
+          onSetStatus: (status, trackingNumber) => handleSetStatus(order.orderId, status, trackingNumber),
+          onClearError: () => setErrorsByOrderId((prev) => ({ ...prev, [order.orderId]: '' })),
+          onComplete: () => handleComplete(order.orderId),
+        }}
+        onCancel={() => setCancelingOrderId(order.orderId)}
+      />
+    );
+  }
+
+  function renderRecentOrder(order) {
+    return (
+      <OrderTable
+        order={order}
+        readOnly
+        onRefund={() => {
+          setErrorsByOrderId((prev) => ({ ...prev, [order.orderId]: '' }));
+          setRefundingOrderId(order.orderId);
+        }}
+      />
+    );
   }
 
   if (!isStaff) {
@@ -1329,41 +1417,10 @@ function OrderTracking() {
       {tab === 'active' &&
         (activeOrdersLoading ? (
           <p className="empty-cart">Loading...</p>
-        ) : activeOrders.length === 0 ? (
+        ) : activeSets.length === 0 ? (
           <p className="empty-cart">No active orders.</p>
         ) : (
-          activeOrders.map((order) => (
-            <div key={order.orderId} className="order-tracking-order">
-              <OrderTable
-                order={order}
-                pickupCellProps={{
-                  isEditing: editingOrderId === order.orderId,
-                  editForm,
-                  onEditFormChange: setEditForm,
-                  isSaving: savingOrderId === order.orderId,
-                  error: errorsByOrderId[order.orderId],
-                  onStartEdit: () => handleStartEdit(order),
-                  onCancelEdit: () => handleCancelEdit(order.orderId),
-                  onSaveEdit: () =>
-                    submitPickupConfirmation(
-                      order.orderId,
-                      editForm.pickupDate,
-                      editForm.pickupTime,
-                      editForm.note,
-                      order.items.some((item) => dietaryMarker(item.type))
-                    ),
-                }}
-                statusCellProps={{
-                  isSaving: savingOrderId === order.orderId,
-                  error: errorsByOrderId[order.orderId],
-                  onSetStatus: (status, trackingNumber) => handleSetStatus(order.orderId, status, trackingNumber),
-                  onClearError: () => setErrorsByOrderId((prev) => ({ ...prev, [order.orderId]: '' })),
-                  onComplete: () => handleComplete(order.orderId),
-                }}
-                onCancel={() => setCancelingOrderId(order.orderId)}
-              />
-            </div>
-          ))
+          activeSets.map((set) => <OrderSet key={set.key} orders={set.orders} renderOrder={renderActiveOrder} />)
         ))}
 
       {cancelingOrderId && (
@@ -1382,17 +1439,8 @@ function OrderTracking() {
         ) : recentOrders.length === 0 ? (
           <p className="empty-cart">No recent orders.</p>
         ) : (
-          recentOrders.map((order) => (
-            <div key={order.orderId} className="order-tracking-order">
-              <OrderTable
-                order={order}
-                readOnly
-                onRefund={() => {
-                  setErrorsByOrderId((prev) => ({ ...prev, [order.orderId]: '' }));
-                  setRefundingOrderId(order.orderId);
-                }}
-              />
-            </div>
+          groupIntoOrderSets(recentOrders).map((set) => (
+            <OrderSet key={set.key} orders={set.orders} renderOrder={renderRecentOrder} />
           ))
         ))}
 

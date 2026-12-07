@@ -697,6 +697,107 @@ describe('Server end to end', { skip: skipReason }, () => {
   });
 
   // =========================================================================
+  describe('Several orders from one checkout', () => {
+    let m1;
+    let half;
+    let first;
+    let second;
+    const pay = async (cart, fulfillment) => {
+      const body = { ...cart, contact: contactFor('m1'), fulfillment };
+      const created = await api('POST', '/api/checkout/create-payment-intent', body, m1);
+      const placed = await api('POST', '/api/checkout', { ...body, paymentIntentId: created.body.paymentIntentId }, m1);
+      assert.equal(placed.status, 200, detail(placed));
+      return placed.body.orders;
+    };
+    // The first order is one half dozen, the second is two, so their money can be told apart.
+    const twoOrderCart = () => ({
+      orders: [1, 2].map((qty) => ({ items: [{ id: half.id, qty }], redemptions: [] })),
+    });
+    const staff = (id, action, body) => api('POST', `/api/orders/${id}/${action}`, body, staffTok);
+    const listed = async (tab) => {
+      const r = await api('GET', `/api/orders/${tab}`, undefined, staffTok);
+      assert.equal(r.status, 200, detail(r));
+      const mine = r.body.orders.filter((o) => o.customerId === 'm1');
+      return Object.fromEntries(mine.map((o) => [o.orderId, o.status]));
+    };
+
+    before(async () => {
+      await seed('m1', 200);
+      m1 = user('m1');
+      half = prods.find((p) => p.type === 'standard' && p.flavor === 'Chocolate Chip' && p.sizeLabel === 'Half Dozen');
+    });
+
+    it('records which order is which on each one, and nothing on a single order', async () => {
+      [first, second] = await pay(twoOrderCart(), pickupAck());
+      const orderIds = [first.orderId, second.orderId];
+      assert.deepEqual((await getOrderById(first.orderId)).checkout, { number: 1, orderIds });
+      assert.deepEqual((await getOrderById(second.orderId)).checkout, { number: 2, orderIds });
+
+      const [alone] = await pay({ orders: [{ items: [{ id: half.id, qty: 1 }], redemptions: [] }] }, pickupAck());
+      assert.equal((await getOrderById(alone.orderId)).checkout, undefined);
+      assert.equal((await staff(alone.orderId, 'cancel')).status, 200);
+      assert.equal(alone.orderId in (await listed('active')), false, 'a finished single order leaves the queue');
+    });
+
+    it("sends the numbering to the customer's My Orders and to staff's Past Orders search", async () => {
+      for (const [path, token] of [
+        ['/api/orders/mine', m1],
+        ['/api/orders/history?customerId=m1', staffTok],
+      ]) {
+        const r = await api('GET', path, undefined, token);
+        assert.equal(r.status, 200, detail(r));
+        const numbers = [first, second].map((o) => r.body.orders.find((x) => x.orderId === o.orderId)?.checkout?.number);
+        assert.deepEqual(numbers, [1, 2], path);
+      }
+    });
+
+    it('lets each order move through its own stages', async () => {
+      const r = await staff(first.orderId, 'confirm-pickup', { pickupDate: dayKey(5), pickupTime: '12:00' });
+      assert.equal(r.status, 200, detail(r));
+      assert.deepEqual(await listed('active'), { [first.orderId]: 'confirmed', [second.orderId]: 'placed' });
+    });
+
+    it('keeps a picked-up order on the active list while the other one is still open', async () => {
+      assert.equal((await staff(first.orderId, 'set-status', { status: 'ready' })).status, 200);
+      assert.equal((await staff(first.orderId, 'complete')).status, 200);
+      assert.deepEqual(await listed('active'), { [first.orderId]: 'completed', [second.orderId]: 'placed' });
+      assert.equal((await listed('recent'))[first.orderId], 'completed', 'and it is under Recent Orders as usual');
+    });
+
+    it('refunds only the canceled order, then drops the whole set from the active list', async () => {
+      const refundsBefore = stripeState.refunds.length;
+      const r = await staff(second.orderId, 'cancel', { refund: true });
+      assert.equal(r.status, 200, detail(r));
+      assert.equal(stripeState.refunds.length, refundsBefore + 1);
+      const { params } = stripeState.refunds.at(-1);
+      assert.equal(params.amount, 2400, 'the second order alone, out of a $36 payment');
+      assert.equal(params.payment_intent, (await getOrderById(first.orderId)).payment.paymentIntentId);
+      assert.equal((await getOrderById(first.orderId)).refund, undefined);
+      assert.deepEqual(await listed('active'), {});
+      const recent = await listed('recent');
+      assert.deepEqual([recent[first.orderId], recent[second.orderId]], ['completed', 'canceled']);
+    });
+
+    it('marks a points-only set the same way', async () => {
+      const reward = { key: 'standard-single', flavors: ['Snickerdoodle'] };
+      const r = await api(
+        'POST',
+        '/api/checkout',
+        {
+          orders: [{ items: [], redemptions: [reward] }, { items: [], redemptions: [reward] }],
+          contact: contactFor('m1'),
+          fulfillment: pickupAck(),
+          checkoutKey: 'several-orders-points-0001',
+        },
+        m1
+      );
+      assert.equal(r.status, 200, detail(r));
+      const orderIds = r.body.orders.map((o) => o.orderId);
+      assert.deepEqual(r.body.orders.map((o) => o.checkout), [{ number: 1, orderIds }, { number: 2, orderIds }]);
+    });
+  });
+
+  // =========================================================================
   describe('The Jolly Bucket', () => {
     it('is on the menu once at $30, can be ordered for pickup, cannot be shipped, and is named on the receipt', async () => {
       await seed('j1', 0);
