@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import ImagePlaceholder from './ImagePlaceholder.jsx';
+import SalePrice from './SalePrice.jsx';
 import { dietaryMarker } from '../constants.js';
 import { cookieImageFor } from '../cookieImages.js';
 import './CookieGrid.css';
@@ -15,6 +16,7 @@ const DEFAULT_TYPE_LABELS = {
   standard: 'Standard',
   special: 'Special',
   premium: 'Premium',
+  seasonal_cookie: 'Seasonal',
 };
 
 // A readable heading for a product type nobody gave a label: 'seasonal_special'
@@ -166,6 +168,7 @@ export function CookieCard({
   return (
     <div className={'cookie-card' + (p.is_sold_out ? ' cookie-card--sold-out' : '')}>
       {isStaff && <StockMenu product={p} onSetSoldOut={onSetSoldOut} />}
+      {p.onSale && <span className="cookie-sale-tag">Sale</span>}
       <div className="cookie-card-body">
         {p.is_sold_out && <p className="cookie-sold-out-badge">Sold Out</p>}
         {imageSrc ? (
@@ -178,7 +181,11 @@ export function CookieCard({
           {p.menuSizeNote && ` (${p.menuSizeNote})`}
           {dietaryMarker(p.type) && ` (${dietaryMarker(p.type)})`}
         </p>
-        {showPrice && <p className="cookie-price">${p.price.toFixed(2)}</p>}
+        {showPrice && (
+          <p className="cookie-price">
+            <SalePrice product={p} />
+          </p>
+        )}
         {p.menuDescription && <p className="cookie-description">{p.menuDescription}</p>}
         {p.is_temperature_controlled ? (
           <p className="cookie-temp-note">Temperature Controlled: Pickup Required</p>
@@ -217,6 +224,8 @@ function CookieGrid({
   typeOrder = DEFAULT_TYPE_ORDER,
   typeLabels = DEFAULT_TYPE_LABELS,
   priceUnitLabel = 'each',
+  // Optional: (a tier's first product, its label) => the notice to show above that tier.
+  tierNote,
   isStaff = false,
   onSetSoldOut,
 }) {
@@ -230,31 +239,35 @@ function CookieGrid({
     // card's own price instead of sharing a tier heading ("Standard $2.00
     // each") — the section's own title is enough.
     const perCardPrice = typeProducts[0].priceOnCard;
+    const note = tierNote?.(typeProducts[0], typeLabels[type]);
     return (
-      <section key={type} className={`product-section product-section--${type}`}>
-        {!perCardPrice && (
-          <h3 className="product-section-title">
-            {typeLabels[type] ?? humanizeType(type)}{' '}
-            <span className="product-section-price">
-              ${typeProducts[0].price.toFixed(2)} {priceUnitLabel}
-            </span>
-          </h3>
-        )}
-        <div className="cookie-grid">
-          {typeProducts.map((p) => (
-            <CookieCard
-              key={p.id}
-              product={p}
-              qty={qtyInActiveOrder(p.id)}
-              addCookieToActiveOrder={addCookieToActiveOrder}
-              removeCookieFromActiveOrder={removeCookieFromActiveOrder}
-              showPrice={perCardPrice}
-              isStaff={isStaff}
-              onSetSoldOut={onSetSoldOut}
-            />
-          ))}
-        </div>
-      </section>
+      <Fragment key={type}>
+        {note && <p className="menu-batch-note">{note}</p>}
+        <section className={`product-section product-section--${type}`}>
+          {!perCardPrice && (
+            <h3 className="product-section-title">
+              {typeLabels[type] ?? humanizeType(type)}{' '}
+              <span className="product-section-price">
+                <SalePrice product={typeProducts[0]} unit={` ${priceUnitLabel}`} badge />
+              </span>
+            </h3>
+          )}
+          <div className="cookie-grid">
+            {typeProducts.map((p) => (
+              <CookieCard
+                key={p.id}
+                product={p}
+                qty={qtyInActiveOrder(p.id)}
+                addCookieToActiveOrder={addCookieToActiveOrder}
+                removeCookieFromActiveOrder={removeCookieFromActiveOrder}
+                showPrice={perCardPrice}
+                isStaff={isStaff}
+                onSetSoldOut={onSetSoldOut}
+              />
+            ))}
+          </div>
+        </section>
+      </Fragment>
     );
   });
 }

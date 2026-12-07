@@ -8,8 +8,12 @@ import goingForAStroll from '../assets/mascot/going_for_a_stroll.webp';
 import roastingMarshmallow from '../assets/mascot/roasting_marshmallow.webp';
 import takingCookiesOutOfOven from '../assets/mascot/taking_cookies_out_of_oven.webp';
 import sleeping from '../assets/mascot/sleeping.webp';
+import christmasPresentAndTree from '../assets/mascot/christmas/present_and_tree.webp';
+import christmasRollingDough from '../assets/mascot/christmas/rolling_dough.webp';
+import christmasBuildingASnowman from '../assets/mascot/christmas/building_a_snowman.webp';
+import christmasDecoratingTheTree from '../assets/mascot/christmas/decorating_the_tree.webp';
 
-export const MASCOT_IMAGES = [
+const EVERYDAY_POSES = [
   enjoyingACookie,
   bakingCookies,
   drinkingHotChocolate,
@@ -18,6 +22,20 @@ export const MASCOT_IMAGES = [
   takingCookiesOutOfOven,
   sleeping,
 ];
+
+// Same format as the everyday poses (transparent WebP, 520px tall), in assets/mascot/christmas/.
+const CHRISTMAS_POSES = [
+  christmasPresentAndTree,
+  christmasRollingDough,
+  christmasBuildingASnowman,
+  christmasDecoratingTheTree,
+];
+
+// Which set Mr. Chip rotates through. Set to false after the season to bring the everyday
+// poses back.
+const CHRISTMAS = true;
+
+export const MASCOT_IMAGES = CHRISTMAS ? CHRISTMAS_POSES : EVERYDAY_POSES;
 
 function shuffle(items) {
   const copy = [...items];

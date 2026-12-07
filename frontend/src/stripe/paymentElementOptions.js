@@ -13,7 +13,9 @@
 // entry are unchanged.
 //
 // To turn the button back on, change 'never' to 'auto' (or delete the `googlePay` line) once
-// Stripe Support has explained or fixed the Radar block, then redeploy the site.
+// Stripe Support has explained or fixed the Radar block, put "Google Pay" back into the payment
+// line on the Policy page (pages/Policy.jsx, which says "card and Apple Pay" while it is
+// hidden), and the README's payment lines, then redeploy the site.
 export const PAYMENT_ELEMENT_OPTIONS = {
   wallets: {
     googlePay: 'never',

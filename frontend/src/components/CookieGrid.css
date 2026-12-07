@@ -247,3 +247,75 @@
   text-align: center;
   font-weight: 600;
 }
+
+/* ---- Sale pricing (see SalePrice.jsx and SALE in backend/models/Cookie.js) ---- */
+
+/* Hidden from the eye, still read aloud by screen readers. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* The regular price, struck through with a red line, then the sale price beside it. */
+.sale-price {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: 0.15rem 0.45rem;
+}
+
+.sale-price-old {
+  color: #6b7280;
+  font-weight: 600;
+  text-decoration: line-through;
+  text-decoration-color: #c62828;
+  text-decoration-thickness: 2px;
+}
+
+.sale-price-now {
+  color: #c62828;
+  font-weight: 800;
+}
+
+/* The red marker that names the sale, next to a price heading. */
+.sale-badge {
+  display: inline-block;
+  align-self: center;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  background: #c62828;
+  color: #fff;
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  line-height: 1.3;
+  text-transform: uppercase;
+}
+
+/* A red "Sale" tag on the corner of every card that is on sale (the staff stock menu
+   sits in the opposite, top-right corner). */
+.cookie-sale-tag {
+  position: absolute;
+  top: 0.4rem;
+  left: 0.4rem;
+  z-index: 1;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  background: #c62828;
+  color: #fff;
+  font-size: 0.7rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  line-height: 1.3;
+  text-transform: uppercase;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+}

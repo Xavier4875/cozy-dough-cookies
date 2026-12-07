@@ -31,6 +31,8 @@ import { formatPickupDateTime } from '../email/format.js';
 import { buildReceiptEmail } from '../email/receipt.js';
 import { buildPickupTimeEmail, buildStatusChangeEmail } from '../email/orderStatusEmail.js';
 import { Order } from '../models/Order.js';
+// The website's own rule for the minimum order, so the server's and the website's can be compared.
+import { minimumOrderSubtotal as websiteMinimum } from '../../frontend/src/constants.js';
 
 // ---------------------------------------------------------------------------
 // Finding Java and the DynamoDB Local jar
@@ -123,6 +125,19 @@ const portOpen = (port) =>
     socket.once('error', () => resolve(false));
   });
 
+// A stand-in seasonal item that exists only in these tests, so the seasonal machinery stays tested end to
+// end whatever is (or is not) in season. Same shape as a real entry in Cookie.TYPES.
+const STAND_IN = 'seasonal_test_item';
+const STAND_IN_ENTRY = {
+  prices: { item: 40.0 },
+  flavors: ['Test Season Bucket'],
+  sizes: ['item'],
+  itemLabel: 'Assorted Test Flavors',
+  description: 'A seasonal item used only by the tests.',
+  pickupOnly: true,
+  priceOnCard: true,
+};
+
 // ---------------------------------------------------------------------------
 // The harness: filled in by the `before` hook below, read by the tests
 // ---------------------------------------------------------------------------
@@ -150,6 +165,7 @@ let markVerified;
 let PutCommand;
 let docClient;
 let CUSTOMERS_TABLE;
+let SALE; // the Christmas Sale switch in models/Cookie.js (the same module the server uses)
 
 const sent = []; // every email the server "sent" (SES input objects)
 const stripeState = { calls: [], refunds: [], failRefunds: false }; // what the server asked Stripe to do
@@ -297,6 +313,15 @@ async function startEverything() {
   allOrders = async () => (await docClient.send(new ScanCommand({ TableName: schema.ORDERS_TABLE }))).Items ?? [];
   putOrder = (order) => docClient.send(new PutCommand({ TableName: schema.ORDERS_TABLE, Item: order }));
 
+  // The Christmas Sale is on in the real catalog. Most groups below check everything else at regular
+  // prices, so the sale starts OFF here; the "Christmas sale pricing" group switches it on for its
+  // own duration and puts it back. (Same module instance as the server's, so the switch is live.)
+  const catalog = await import('../models/Cookie.js');
+  SALE = catalog.SALE;
+  SALE.active = false;
+  // Must happen before index.js loads: the server builds its product list from Cookie.TYPES at startup.
+  catalog.Cookie.TYPES[STAND_IN] = STAND_IN_ENTRY;
+
   // Start the real server. Its own log lines are swallowed so the test report stays readable.
   realConsole = { log: console.log, error: console.error, warn: console.warn };
   console.log = () => {};
@@ -343,7 +368,7 @@ describe('Server end to end', { skip: skipReason }, () => {
   after(stopEverything);
 
   // =========================================================================
-  describe('Gobble Bucket (seasonal item)', () => {
+  describe('A seasonal item (a test stand-in, so these do not depend on what is in season)', () => {
     let G;
     let half;
     let g1;
@@ -354,18 +379,18 @@ describe('Server end to end', { skip: skipReason }, () => {
     before(async () => {
       await seed('g1', 0);
       g1 = user('g1');
-      G = prods.find((p) => p.type === 'seasonal_gobble_bucket');
+      G = prods.find((p) => p.type === STAND_IN);
       half = prods.find((p) => p.type === 'standard' && p.flavor === 'Chocolate Chip' && p.sizeLabel === 'Half Dozen');
       salesBefore = (await api('GET', '/api/sales?period=total', undefined, staffTok)).body.totalRevenue;
     });
 
     it('is on the menu exactly once, named, priced and described the way the menu shows it', () => {
-      assert.equal(prods.filter((p) => p.type === 'seasonal_gobble_bucket').length, 1);
-      assert.equal(prods.filter((p) => p.flavor === 'Gobble Bucket').length, 1);
-      assert.equal(G.flavor, 'Gobble Bucket');
+      assert.equal(prods.filter((p) => p.type === STAND_IN).length, 1);
+      assert.equal(prods.filter((p) => p.flavor === 'Test Season Bucket').length, 1);
+      assert.equal(G.flavor, 'Test Season Bucket');
       assert.equal(G.price, 40);
-      assert.equal(G.sizeLabel, 'Chocolate Chip, Monster & Sugar');
-      assert.equal(G.menuDescription, 'A mix of mini chocolate chip, monster, and sugar cookies.');
+      assert.equal(G.sizeLabel, 'Assorted Test Flavors');
+      assert.equal(G.menuDescription, 'A seasonal item used only by the tests.');
       // An ordinary card with its own price, not a flavor picker, and nothing for the customer to choose.
       assert.equal(G.priceOnCard, true);
       assert.equal(G.pickerTitle, null);
@@ -381,18 +406,19 @@ describe('Server end to end', { skip: skipReason }, () => {
       const refrigerated = prods.filter((p) => p.is_temperature_controlled);
       assert.ok(refrigerated.length > 0);
       assert.ok(refrigerated.every((p) => p.is_pickup_only === true), 'every refrigerated product must also be pickup only');
-      // The Gobble Bucket is the only pickup-only product that is not refrigerated.
+      // The seasonal buckets are the only pickup-only products that are not refrigerated.
       const notCold = prods.filter((p) => p.is_pickup_only && !p.is_temperature_controlled).map((p) => p.flavor);
-      assert.deepEqual([...new Set(notCold)], ['Gobble Bucket']);
+      assert.deepEqual([...new Set(notCold)].sort(), ['Jolly Bucket', 'Test Season Bucket']);
       // Ordinary cookies are neither, so they ship as before.
       assert.ok(prods.filter((p) => ['standard', 'special', 'premium'].includes(p.type)).every((p) => !p.is_pickup_only === !p.is_temperature_controlled));
     });
 
-    it('leaves the rest of the menu alone, and has no standalone sugar cookie', () => {
-      const others = prods.filter((p) => p.type !== 'seasonal_gobble_bucket');
+    it('leaves the rest of the menu alone, and sells sugar cookies only as a seasonal flavor', () => {
+      const others = prods.filter((p) => !p.type.startsWith('seasonal_'));
       assert.ok(others.length > 50);
       assert.ok(others.every((p) => p.is_item === false && p.menuDescription === null), 'no other product should carry the seasonal fields');
-      assert.ok(!prods.some((p) => p.baseFlavor === 'Sugar' || p.baseFlavor === 'Sugar Cookie'), 'sugar cookies exist only inside the bucket');
+      const sugar = prods.filter((p) => p.baseFlavor === 'Sugar' || p.baseFlavor === 'Sugar Cookie');
+      assert.ok(sugar.length > 0 && sugar.every((p) => p.type === 'seasonal_cookie'), 'sugar cookies are only the seasonal flavor');
     });
 
     it('charges $40 for one, $80 for two, and adds it to an ordinary order', async () => {
@@ -435,7 +461,7 @@ describe('Server end to end', { skip: skipReason }, () => {
     it('refuses a zero quantity, a made-up variant, and a pickup order without the agreement', async () => {
       let r = await intent([{ id: G.id, qty: 0 }]);
       assert.equal(r.status, 400, detail(r));
-      r = await intent([{ id: 'seasonal_gobble_bucket:gobble-bucket:bucket', qty: 1 }]);
+      r = await intent([{ id: 'seasonal_test_item:test-season-bucket:bucket', qty: 1 }]);
       assert.equal(r.status, 400);
       assert.match(r.body.error, /Unknown product/);
       r = await intent([{ id: G.id, qty: 1 }], { ...pickupAck(), acknowledgedPickupNotice: undefined });
@@ -453,8 +479,8 @@ describe('Server end to end', { skip: skipReason }, () => {
 
       const order = await getOrderById(placed.body.orders[0].orderId);
       const item = order.items[0];
-      assert.equal(item.flavor, 'Gobble Bucket');
-      assert.equal(item.sizeLabel, 'Chocolate Chip, Monster & Sugar');
+      assert.equal(item.flavor, 'Test Season Bucket');
+      assert.equal(item.sizeLabel, 'Assorted Test Flavors');
       assert.equal(item.price, 40);
       assert.equal(item.qty, 1);
       assert.equal(item.is_temperature_controlled, false, 'nothing to keep cold');
@@ -465,10 +491,10 @@ describe('Server end to end', { skip: skipReason }, () => {
 
       await flushEmails();
       const receipt = textOf(toCustomer('g1@example.com')[0]);
-      assert.match(receipt, /Gobble Bucket \(Chocolate Chip, Monster & Sugar\)/);
+      assert.match(receipt, /Test Season Bucket \(Assorted Test Flavors\)/);
       assert.match(receipt, /\$40\.00/);
       const staffMail = textOf(toCustomer('staff1@example.com')[0]);
-      assert.match(staffMail, /Gobble Bucket \(Chocolate Chip, Monster & Sugar\)/, 'so the baker knows what to make');
+      assert.match(staffMail, /Test Season Bucket \(Assorted Test Flavors\)/, 'so the baker knows what to make');
     });
 
     it('can be marked out of stock by staff, which stops orders for it until it is back', async () => {
@@ -478,7 +504,7 @@ describe('Server end to end', { skip: skipReason }, () => {
         assert.ok(r.status === 200 && r.body.is_sold_out === true, detail(r));
         r = await intent([{ id: G.id, qty: 1 }]);
         assert.equal(r.status, 400);
-        assert.match(r.body.error, /Gobble Bucket \(Chocolate Chip, Monster & Sugar\) is sold out/);
+        assert.match(r.body.error, /Test Season Bucket \(Assorted Test Flavors\) is sold out/);
       } finally {
         await toggle(false);
       }
@@ -489,13 +515,218 @@ describe('Server end to end', { skip: skipReason }, () => {
     it('shows up in Sales as an item sold, and is not counted as cookies', async () => {
       const sales = await api('GET', '/api/sales?period=total', undefined, staffTok);
       assert.equal(sales.status, 200, detail(sales));
-      const sold = sales.body.itemsSold.find((x) => x.flavor === 'Gobble Bucket');
-      assert.ok(sold, 'Gobble Bucket should be listed under items sold');
+      const sold = sales.body.itemsSold.find((x) => x.flavor === 'Test Season Bucket');
+      assert.ok(sold, 'the seasonal item should be listed under items sold');
       assert.equal(sold.qty, 1);
       assert.equal(sold.revenue, 40);
-      assert.equal(sold.sizeLabel, 'Chocolate Chip, Monster & Sugar');
+      assert.equal(sold.sizeLabel, 'Assorted Test Flavors');
       assert.equal(sales.body.totalRevenue - salesBefore, 40);
-      assert.ok(!sales.body.flavorsSold.some((x) => /Gobble/.test(x.flavor)), 'a bucket is not a cookie count');
+      assert.ok(!sales.body.flavorsSold.some((x) => /Test Season/.test(x.flavor)), 'a bucket is not a cookie count');
+    });
+
+    it('no longer sells the Gobble Bucket, even to a cart that still holds it', async () => {
+      assert.ok(!prods.some((p) => p.flavor === 'Gobble Bucket' || p.type === 'seasonal_gobble_bucket'), 'not on the menu');
+      const r = await intent([{ id: 'seasonal_gobble_bucket:gobble-bucket:item', qty: 1 }]);
+      assert.equal(r.status, 400, detail(r));
+      assert.match(r.body.error, /Unknown product/);
+    });
+
+    it('still lists, counts and refunds an order placed while the Gobble Bucket was on the menu', async () => {
+      const sales = async () => (await api('GET', '/api/sales?period=total', undefined, staffTok)).body;
+      const revenueBefore = (await sales()).totalRevenue;
+      await putOrder({
+        orderId: 'old-gobble-order',
+        status: 'placed',
+        items: [{ id: 'seasonal_gobble_bucket:gobble-bucket:item', type: 'seasonal_gobble_bucket', flavor: 'Gobble Bucket', sizeLabel: 'Chocolate Chip, Monster & Sugar', price: 40, qty: 1, is_temperature_controlled: false }],
+        subtotal: 40,
+        total: 40,
+        contact: contactFor('g1'),
+        email: 'g1@example.com',
+        customerId: 'g1',
+        pointsEarned: 40,
+        pointsSpent: 0,
+        fulfillment: { method: 'pickup', pickupDate: dayKey(3), pickupTime: '12:00' },
+        createdAt: new Date().toISOString(),
+        payment: { provider: 'stripe', paymentIntentId: 'pi_old_gobble', amount: 4000, status: 'succeeded' },
+      });
+      const active = await api('GET', '/api/orders/active', undefined, staffTok);
+      const listed = active.body.orders.find((o) => o.orderId === 'old-gobble-order');
+      assert.equal(listed?.items[0].flavor, 'Gobble Bucket', 'staff still see what to make');
+      const now = await sales();
+      assert.equal(now.totalRevenue - revenueBefore, 40);
+      assert.ok(now.itemsSold.some((x) => x.flavor === 'Gobble Bucket'), 'Sales still names it');
+
+      sent.length = 0;
+      const cancel = await api('POST', '/api/orders/old-gobble-order/cancel', { refund: true }, staffTok);
+      assert.ok(cancel.status === 200 && cancel.body.status === 'canceled', detail(cancel));
+      await flushEmails();
+      assert.match(textOf(toCustomer('g1@example.com').at(-1)), /Gobble Bucket \(Chocolate Chip, Monster & Sugar\)/);
+    });
+  });
+
+  // =========================================================================
+  describe('The seasonal cookies', () => {
+    const FLAVORS = ['Chocolate Peppermint', 'Sugar', 'Gingerbread', 'Peanut Butter Blossom'];
+
+    it('are on the menu as a single, half dozen and full dozen of each flavor, priced like a standard cookie', () => {
+      const seasonal = prods.filter((p) => p.type === 'seasonal_cookie');
+      assert.equal(seasonal.length, FLAVORS.length * 3);
+      assert.deepEqual([...new Set(seasonal.map((p) => p.flavor))], FLAVORS);
+      const standard = prods.filter((p) => p.type === 'standard' && p.flavor === 'Chocolate Chip');
+      for (const size of ['Single', 'Half Dozen', 'Full Dozen']) {
+        const expected = standard.find((p) => p.sizeLabel === size).price;
+        assert.deepEqual([...new Set(seasonal.filter((p) => p.sizeLabel === size).map((p) => p.price))], [expected], size);
+      }
+      // Ordinary cookies: not pickup only, not refrigerated, not a fixed item.
+      assert.ok(seasonal.every((p) => !p.is_pickup_only && !p.is_temperature_controlled && !p.is_item && !p.is_batch));
+      assert.ok(seasonal.every((p) => p.is_single || p.is_half_dozen || p.is_full_dozen));
+    });
+
+    it('can be ordered, mixed with other cookies, and shipped', async () => {
+      await seed('sc1', 0);
+      const sc1 = user('sc1');
+      const find = (flavor, size) => prods.find((p) => p.type === 'seasonal_cookie' && p.flavor === flavor && p.sizeLabel === size);
+      const intent = (items, fulfillment = pickupAck()) =>
+        api('POST', '/api/checkout/create-payment-intent', { orders: [{ items, redemptions: [] }], contact: contactFor('sc1'), fulfillment }, sc1);
+      const half = find('Gingerbread', 'Half Dozen');
+      const dozen = find('Peanut Butter Blossom', 'Full Dozen');
+      const chip = prods.find((p) => p.type === 'standard' && p.flavor === 'Chocolate Chip' && p.sizeLabel === 'Half Dozen');
+
+      let r = await intent([{ id: half.id, qty: 1 }]);
+      assert.ok(r.status === 200 && r.body.amount === Math.round(half.price * 100), detail(r));
+      r = await intent([{ id: half.id, qty: 1 }, { id: dozen.id, qty: 1 }, { id: chip.id, qty: 1 }]);
+      assert.ok(r.status === 200 && r.body.amount === Math.round((half.price + dozen.price + chip.price) * 100), detail(r));
+      // Shipping is allowed (they are not pickup only) and adds the flat fee.
+      r = await intent([{ id: half.id, qty: 2 }], SHIP);
+      assert.ok(r.status === 200 && r.body.amount > Math.round(half.price * 2 * 100), detail(r));
+    });
+  });
+
+  // =========================================================================
+  describe('Tracking numbers for shipping orders', () => {
+    const FIRST = '9400111899560000123456';
+    const SECOND = '9400111899560000654321';
+    const setStatus = (id, status, trackingNumber) =>
+      api('POST', `/api/orders/${id}/set-status`, { status, trackingNumber }, staffTok);
+    const order = (orderId, fulfillment) => ({
+      orderId,
+      status: 'confirmed',
+      items: [{ id: 'standard:chocolate-chip:half_dozen', type: 'standard', flavor: 'Chocolate Chip', sizeLabel: 'Half Dozen', price: 12, qty: 1 }],
+      subtotal: 12,
+      shippingFee: fulfillment.method === 'shipping' ? 24 : undefined,
+      total: fulfillment.method === 'shipping' ? 36 : 12,
+      contact: contactFor('tr1'),
+      email: 'tr1@example.com',
+      fulfillment,
+      createdAt: new Date().toISOString(),
+      confirmedAt: new Date().toISOString(),
+    });
+    const mail = () => toCustomer('tr1@example.com');
+
+    before(async () => {
+      await putOrder(order('ship-tracking', SHIP));
+      await putOrder(order('pickup-no-tracking', { method: 'pickup', pickupDate: dayKey(5), pickupTime: '12:00' }));
+      sent.length = 0;
+    });
+
+    it('will not mark a shipping order shipped without a real tracking number', async () => {
+      for (const bad of [undefined, '', 'hello there']) {
+        const r = await setStatus('ship-tracking', 'ready', bad);
+        assert.equal(r.status, 400, detail(r));
+        assert.match(r.body.error, /tracking number/);
+      }
+      assert.equal((await getOrderById('ship-tracking')).status, 'confirmed');
+      await flushEmails();
+      assert.equal(mail().length, 0, 'and nobody is emailed');
+    });
+
+    it('saves the number and emails it to the customer', async () => {
+      const r = await setStatus('ship-tracking', 'ready', '9400 1118 9956 0000 1234 56');
+      assert.ok(r.status === 200 && r.body.status === 'ready' && r.body.trackingNumber === FIRST, detail(r));
+      const saved = await getOrderById('ship-tracking');
+      assert.equal(saved.trackingNumber, FIRST);
+      assert.equal(saved.fulfillment.trackingNumber, undefined, 'kept beside fulfillment, not inside it');
+      await flushEmails();
+      assert.equal(mail().length, 1);
+      assert.match(textOf(mail()[0]), /Your order has shipped!/);
+      assert.ok(textOf(mail()[0]).includes(`Tracking number: ${FIRST}`));
+      assert.ok(htmlOf(mail()[0]).includes(`tools.usps.com/go/TrackConfirmAction?tLabels=${FIRST}`));
+    });
+
+    it('lets staff correct it, emailing only when the number actually changes and keeping the ship time', async () => {
+      const shippedAt = (await getOrderById('ship-tracking')).readyAt;
+      sent.length = 0;
+      let r = await setStatus('ship-tracking', 'ready', FIRST);
+      assert.equal(r.status, 200, detail(r));
+      await flushEmails();
+      assert.equal(mail().length, 0, 'the same number again is not news');
+
+      r = await setStatus('ship-tracking', 'ready', SECOND);
+      assert.ok(r.status === 200 && r.body.trackingNumber === SECOND, detail(r));
+      const saved = await getOrderById('ship-tracking');
+      assert.equal(saved.trackingNumber, SECOND);
+      assert.equal(saved.readyAt, shippedAt);
+      await flushEmails();
+      assert.equal(mail().length, 1);
+      assert.match(textOf(mail()[0]), /tracking number for your order has been updated/);
+      assert.ok(textOf(mail()[0]).includes(SECOND) && !textOf(mail()[0]).includes(FIRST));
+    });
+
+    it('drops the number if the order is moved back, and keeps it through delivery', async () => {
+      let r = await setStatus('ship-tracking', 'confirmed');
+      assert.ok(r.status === 200 && r.body.trackingNumber === null, detail(r));
+      assert.equal((await getOrderById('ship-tracking')).trackingNumber, undefined);
+
+      assert.equal((await setStatus('ship-tracking', 'ready', FIRST)).status, 200);
+      await flushEmails(); // let the status emails above go out before counting the next one
+      sent.length = 0;
+      r = await api('POST', '/api/orders/ship-tracking/complete', undefined, staffTok);
+      assert.equal(r.status, 200, detail(r));
+      assert.equal((await getOrderById('ship-tracking')).trackingNumber, FIRST);
+      await flushEmails();
+      assert.match(textOf(mail()[0]), /Your order has been delivered!/);
+      assert.ok(!textOf(mail()[0]).includes('Tracking number'));
+    });
+
+    it('asks nothing of a pickup order', async () => {
+      const r = await setStatus('pickup-no-tracking', 'ready');
+      assert.ok(r.status === 200 && r.body.status === 'ready', detail(r));
+      assert.equal('trackingNumber' in r.body, false);
+      assert.equal((await getOrderById('pickup-no-tracking')).trackingNumber, undefined);
+    });
+  });
+
+  // =========================================================================
+  describe('The Jolly Bucket', () => {
+    it('is on the menu once at $30, can be ordered for pickup, cannot be shipped, and is named on the receipt', async () => {
+      await seed('j1', 0);
+      const j1 = user('j1');
+      const listed = prods.filter((p) => p.flavor === 'Jolly Bucket');
+      assert.equal(listed.length, 1);
+      const [jolly] = listed;
+      assert.deepEqual(
+        [jolly.type, jolly.price, jolly.sizeLabel, jolly.menuDescription, jolly.is_pickup_only],
+        ['seasonal_jolly_bucket', 30, 'Chocolate Chip, Sugar & Monster', 'A mix of 20 mini chocolate chip, sugar, and monster cookies.', true]
+      );
+
+      const cart = { orders: [{ items: [{ id: jolly.id, qty: 1 }], redemptions: [] }] };
+      const intent = (fulfillment) => api('POST', '/api/checkout/create-payment-intent', { ...cart, contact: contactFor('j1'), fulfillment }, j1);
+      const shipped = await intent(SHIP);
+      assert.equal(shipped.status, 400, detail(shipped));
+      assert.match(shipped.body.error, /available for pickup only, not shipping/);
+
+      const fulfillment = pickupAck();
+      const created = await intent(fulfillment);
+      assert.ok(created.status === 200 && created.body.amount === 3000, detail(created));
+      sent.length = 0;
+      const placed = await api('POST', '/api/checkout', { ...cart, contact: contactFor('j1'), fulfillment, paymentIntentId: created.body.paymentIntentId }, j1);
+      assert.ok(placed.status === 200 && placed.body.orders?.length === 1, detail(placed));
+      const order = await getOrderById(placed.body.orders[0].orderId);
+      assert.deepEqual([order.items[0].flavor, order.items[0].price, order.total], ['Jolly Bucket', 30, 30]);
+      await flushEmails();
+      const receipt = textOf(toCustomer('j1@example.com')[0]);
+      assert.match(receipt, /Jolly Bucket \(Chocolate Chip, Sugar & Monster\)/);
+      assert.match(receipt, /\$30\.00/);
     });
   });
 
@@ -535,9 +766,9 @@ describe('Server end to end', { skip: skipReason }, () => {
 
     it('still requires $12 for an ordinary order, for signed-in customers and verified guests alike', async () => {
       assert.ok(single && half, 'test products found');
-      // The menu prices the server sends: a standard single is $2.50 and a special single $3.50.
+      // The menu prices the server sends: a standard single is $2.50 and a special single $3.
       assert.equal(single.price, 2.5);
-      assert.equal(prods.find((p) => p.type === 'special' && p.sizeLabel === 'Single').price, 3.5);
+      assert.equal(prods.find((p) => p.type === 'special' && p.sizeLabel === 'Single').price, 3);
       let r = await intent('c1', c1, cart([{ id: single.id, qty: 1 }]));
       assert.equal(r.status, 400, detail(r));
       assert.match(r.body.error, /at least \$12\.00/);
@@ -1409,6 +1640,156 @@ describe('Server end to end', { skip: skipReason }, () => {
       const html = htmlOf(lastToCustomer());
       assert.doesNotMatch(html, /<script>/);
       assert.match(html, /&lt;script&gt;/);
+    });
+  });
+
+  // =========================================================================
+  describe('Christmas sale pricing', () => {
+    let hs1;
+    let menu;
+    const pick = (type, flavor, sizeLabel) =>
+      menu.find((p) => p.type === type && (flavor === undefined || p.flavor === flavor) && (sizeLabel === undefined || p.sizeLabel === sizeLabel));
+    const intent = (items, fulfillment = pickupAck()) =>
+      api('POST', '/api/checkout/create-payment-intent', { orders: [{ items, redemptions: [] }], contact: contactFor('hs1'), fulfillment }, hs1);
+    const amountFor = async (product, qty = 1) => {
+      const r = await intent([{ id: product.id, qty }]);
+      assert.equal(r.status, 200, `${product.flavor} ${product.sizeLabel}: ${detail(r)}`);
+      return r.body.amount;
+    };
+
+    before(async () => {
+      SALE.active = true;
+      await seed('hs1', 0);
+      hs1 = user('hs1');
+      menu = (await api('GET', '/api/products')).body;
+    });
+    after(() => {
+      SALE.active = false;
+    });
+
+    it('sends the menu both prices for every sale item, and leaves a seasonal item that is not on the list alone', () => {
+      const std = pick('standard', 'Chocolate Chip', 'Single');
+      assert.deepEqual([std.price, std.regularPrice, std.onSale, std.saleLabel], [2, 2.5, true, 'Christmas Sale']);
+      const premiumDozen = pick('premium', undefined, 'Full Dozen');
+      assert.deepEqual([premiumDozen.price, premiumDozen.regularPrice], [72, 84]);
+      const premiumHalf = pick('premium', undefined, 'Half Dozen');
+      assert.deepEqual([premiumHalf.price, premiumHalf.regularPrice], [36, 42]);
+      const rolls = pick('cozy_rolls');
+      assert.deepEqual([rolls.price, rolls.regularPrice], [25, 32]);
+      const bucket = pick('bucket');
+      assert.deepEqual([bucket.price, bucket.regularPrice], [45, 55]);
+      assert.deepEqual([pick('gluten_free_standard').price, pick('gluten_free_standard').regularPrice], [70, 80]);
+      assert.deepEqual([pick('sugar_free_special').price, pick('sugar_free_special').regularPrice], [80, 95]);
+      assert.deepEqual([pick('gluten_free_bucket').price, pick('sugar_free_bucket').price], [55, 55]);
+
+      const gobble = pick(STAND_IN);
+      assert.deepEqual([gobble.price, gobble.onSale, gobble.regularPrice, gobble.saleLabel], [40, false, null, null]);
+      // Everything except the Special tier and the seasonal items (the Jolly Bucket and the stand-in) is on
+      // sale, and nothing that is not has a regular price attached.
+      const offSale = menu.filter((p) => !p.onSale);
+      assert.deepEqual([...new Set(offSale.map((p) => p.type))].sort(), [STAND_IN, 'seasonal_jolly_bucket', 'special'].sort());
+      assert.equal(offSale.length, 2 + menu.filter((p) => p.type === 'special').length);
+      assert.equal(pick('seasonal_jolly_bucket').price, 30);
+      // The seasonal cookies are on sale at the same prices as the standard ones.
+      const gingerHalf = pick('seasonal_cookie', 'Gingerbread', 'Half Dozen');
+      assert.deepEqual([gingerHalf.price, gingerHalf.regularPrice, gingerHalf.onSale], [10, 12, true]);
+      assert.deepEqual([pick('seasonal_cookie', 'Sugar', 'Single').price, pick('seasonal_cookie', 'Sugar', 'Single').regularPrice], [2, 2.5]);
+      const special = (size) => pick('special', 'Brownie', size);
+      assert.deepEqual(['Single', 'Half Dozen', 'Full Dozen'].map((size) => special(size).price), [3, 18, 36]);
+      assert.ok(menu.filter((p) => !p.onSale).every((p) => p.regularPrice === null));
+    });
+
+    it('charges the sale price at checkout, for every kind of item', async () => {
+      const halfStd = pick('standard', 'Chocolate Chip', 'Half Dozen');
+      assert.equal(await amountFor(halfStd, 2), 2000, 'two standard half dozens');
+      assert.equal(await amountFor(pick('standard', 'Chocolate Chip', 'Single'), 6), 1200, 'six standard singles');
+      assert.equal(await amountFor(pick('standard', 'Chocolate Chip', 'Full Dozen')), 1900, 'standard dozen');
+      assert.equal(await amountFor(pick('special', 'Brownie', 'Single'), 4), 1200, 'four special singles, not on sale');
+      assert.equal(await amountFor(pick('special', 'Brownie', 'Half Dozen')), 1800, 'special half dozen, not on sale');
+      assert.equal(await amountFor(pick('special', 'Brownie', 'Full Dozen')), 3600, 'special dozen, not on sale');
+      assert.equal(await amountFor(pick('premium', undefined, 'Half Dozen')), 3600, 'premium half dozen');
+      assert.equal(await amountFor(pick('premium', undefined, 'Full Dozen')), 7200, 'premium dozen');
+      assert.equal(await amountFor(pick('cozy_rolls')), 2500, 'cozy rolls');
+      assert.equal(await amountFor(pick('bucket')), 4500, 'cozy dough bucket');
+      assert.equal(await amountFor(pick('gluten_free_standard')), 7000, 'gluten-free standard batch');
+      assert.equal(await amountFor(pick('gluten_free_bucket')), 5500, 'gluten-free bucket');
+      assert.equal(await amountFor(pick(STAND_IN)), 4000, 'a seasonal item that is not on the sale list is charged its regular price');
+      assert.equal(await amountFor(pick('seasonal_jolly_bucket')), 3000, 'the Jolly Bucket');
+      assert.equal(await amountFor(pick('seasonal_cookie', 'Peanut Butter Blossom', 'Full Dozen')), 1900, 'a seasonal dozen, like a standard dozen');
+      assert.equal(await amountFor(pick('seasonal_cookie', 'Gingerbread', 'Half Dozen'), 2), 2000, 'two seasonal half dozens');
+    });
+
+    it("uses the standard half dozen's price as the minimum order during the sale", async () => {
+      const halfStd = pick('standard', 'Chocolate Chip', 'Half Dozen');
+      const single = pick('standard', 'Chocolate Chip', 'Single');
+      // A half dozen ($10.00) can be bought on its own: it is exactly the minimum.
+      let r = await intent([{ id: halfStd.id, qty: 1 }]);
+      assert.ok(r.status === 200 && r.body.amount === 1000, detail(r));
+      r = await intent([{ id: single.id, qty: 4 }]); // $8
+      assert.equal(r.status, 400, detail(r));
+      assert.match(r.body.error, /at least \$10\.00/);
+      r = await intent([{ id: single.id, qty: 5 }]); // $10, exactly
+      assert.ok(r.status === 200 && r.body.amount === 1000, detail(r));
+      // The website works out the same minimum from the menu the server sends it.
+      assert.equal(websiteMinimum(menu), 10);
+    });
+
+    it('leaves reward costs on the regular prices', async () => {
+      const catalog = (await api('GET', '/api/rewards/catalog')).body;
+      const points = (key) => catalog.find((c) => c.key === key).points;
+      assert.equal(points('standard-dozen'), 600);
+      assert.equal(points('special-dozen'), 900);
+      assert.equal(points('premium-single'), 175);
+      assert.equal(points('standard-single'), 50);
+      assert.equal(points('special-single'), 75);
+    });
+
+    it('saves what was paid, earns points on it, and is not changed when the sale ends', async () => {
+      const halfStd = pick('standard', 'Chocolate Chip', 'Half Dozen');
+      const cart = { orders: [{ items: [{ id: halfStd.id, qty: 2 }], redemptions: [] }] };
+      const fulfillment = pickupAck();
+      const created = await api('POST', '/api/checkout/create-payment-intent', { ...cart, contact: contactFor('hs1'), fulfillment }, hs1);
+      assert.equal(created.body.amount, 2000, detail(created));
+      sent.length = 0;
+      const placed = await api('POST', '/api/checkout', { ...cart, contact: contactFor('hs1'), fulfillment, paymentIntentId: created.body.paymentIntentId }, hs1);
+      assert.ok(placed.status === 200 && placed.body.orders?.length === 1, detail(placed));
+      const orderId = placed.body.orders[0].orderId;
+
+      const order = await getOrderById(orderId);
+      assert.equal(order.items[0].price, 10);
+      assert.equal(order.items[0].qty, 2);
+      assert.equal(order.total, 20);
+      assert.equal(order.payment.amount, 2000);
+      assert.equal(order.pointsEarned, 20, 'points follow what was paid');
+      await flushEmails();
+      const receipt = textOf(toCustomer('hs1@example.com')[0]);
+      assert.match(receipt, /Chocolate Chip \(Half Dozen\)/);
+      assert.match(receipt, /\$20\.00/);
+
+      // The sale ends: new orders cost the regular price again, but the saved order is untouched.
+      SALE.active = false;
+      assert.equal(await amountFor(halfStd, 2), 2400, 'after the sale, two half dozens are $24 again');
+      const again = await getOrderById(orderId);
+      assert.equal(again.items[0].price, 10);
+      assert.equal(again.total, 20);
+      const mine = await api('GET', '/api/orders/mine', undefined, hs1);
+      const listed = mine.body.orders.find((o) => o.orderId === orderId);
+      assert.equal(listed.total, 20);
+      assert.equal(listed.items[0].price, 10, "the customer's own order history still shows what they paid");
+    });
+
+    it('puts the minimum back to $12.00, on the server and on the website, when the sale ends', async () => {
+      SALE.active = false;
+      const regularMenu = (await api('GET', '/api/products')).body;
+      assert.equal(websiteMinimum(regularMenu), 12);
+      const halfStd = pick('standard', 'Chocolate Chip', 'Half Dozen');
+      assert.equal(regularMenu.find((p) => p.id === halfStd.id).price, 12);
+      assert.ok(regularMenu.every((p) => p.onSale === false && p.regularPrice === null), 'no sale markers once it is over');
+      const single = pick('standard', 'Chocolate Chip', 'Single');
+      const r = await intent([{ id: single.id, qty: 4 }]); // $10 at the regular $2.50
+      assert.equal(r.status, 400, detail(r));
+      assert.match(r.body.error, /at least \$12\.00/);
+      assert.equal(await amountFor(halfStd), 1200, 'a half dozen alone is $12.00 again, which meets the minimum');
     });
   });
 });

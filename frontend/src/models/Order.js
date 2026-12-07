@@ -2,7 +2,6 @@ import {
   SHIPPING_MEDIUM_MAX_COOKIES,
   SHIPPING_FEE_MEDIUM,
   SHIPPING_FEE_LARGE,
-  MIN_ORDER_SUBTOTAL,
 } from '../constants.js';
 
 // crypto.randomUUID() only exists in secure contexts (HTTPS, or the
@@ -66,9 +65,11 @@ export class Order {
     return this.items.some((item) => item.cookie.isReward === true);
   }
 
-  // Whether the cart should block checkout for being under the minimum.
-  get belowMinimum() {
-    return !this.hasReward && this.total < MIN_ORDER_SUBTOTAL;
+  // Whether the cart should block checkout for being under the minimum. `minimum` is
+  // the current minimum order (see minimumOrderSubtotal in constants.js): it is not a
+  // fixed number, because it follows the standard half dozen's price.
+  isBelowMinimum(minimum) {
+    return !this.hasReward && this.total < minimum;
   }
 
   get cookieCount() {
@@ -76,8 +77,8 @@ export class Order {
   }
 
   // Shipping isn't available when any item can't be shipped: it needs
-  // refrigeration, or the shop simply doesn't ship it (is_pickup_only, e.g. the
-  // Gobble Bucket). Redeemed rewards carry only is_temperature_controlled, which is
+  // refrigeration, or the shop simply doesn't ship it (is_pickup_only, e.g. a
+  // seasonal bucket). Redeemed rewards carry only is_temperature_controlled, which is
   // why that is checked too. UX preview only; the server decides.
   get requiresPickup() {
     return this.items.some((item) => item.cookie.is_pickup_only || item.cookie.is_temperature_controlled);

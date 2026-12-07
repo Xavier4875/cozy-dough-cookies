@@ -13,6 +13,7 @@ import {
   itemPriceText,
 } from '../constants.js';
 import { describePaymentMethod } from '../paymentMethod.js';
+import { uspsTrackingUrl } from '../tracking.js';
 import {
   canRefundRecentOrder,
   isRefundedAfterPickup,
@@ -334,6 +335,68 @@ function ChangeStatusModal({ status, labels, isSaving, error, onSelect, onClose 
   );
 }
 
+// Asks for the tracking number when a shipping order is marked as shipped, and
+// again (prefilled) when staff correct it. The customer is emailed the number,
+// so nothing is saved until the button here is pressed; the server checks the
+// number (see backend/shipping/tracking.js) and its message shows here.
+function TrackingNumberModal({ current, isShipped, isSaving, error, onSubmit, onClose }) {
+  const [value, setValue] = useState(current ?? '');
+  const editing = isShipped && Boolean(current);
+
+  return (
+    <div className="change-status-overlay" onClick={isSaving ? undefined : onClose}>
+      <form
+        className="change-status-modal tracking-number-modal"
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={(e) => {
+          e.preventDefault();
+          onSubmit(value);
+        }}
+      >
+        <h2>{editing ? 'Edit Tracking Number' : isShipped ? 'Add Tracking Number' : 'Mark as Shipped'}</h2>
+        <p>
+          {editing
+            ? 'The customer will be emailed the corrected number.'
+            : 'The customer will be emailed that their order has shipped, with this number.'}
+        </p>
+        <label>
+          USPS tracking number
+          <input
+            type="text"
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            autoComplete="off"
+            autoCapitalize="characters"
+            spellCheck={false}
+            autoFocus
+          />
+        </label>
+        {error && <p className="order-tracking-action-error">{error}</p>}
+        <div className="tracking-number-actions">
+          <button type="button" onClick={onClose} disabled={isSaving}>
+            Cancel
+          </button>
+          <button type="submit" className="order-tracking-save-btn" disabled={isSaving || !value.trim()}>
+            {isSaving ? 'Saving…' : editing ? 'Save and email customer' : 'Send to customer'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+// The saved number, linked to USPS. Shown on shipped shipping orders.
+function TrackingLine({ trackingNumber }) {
+  return (
+    <p className="order-tracking-staff-note">
+      Tracking:{' '}
+      <a href={uspsTrackingUrl(trackingNumber)} target="_blank" rel="noreferrer">
+        {trackingNumber}
+      </a>
+    </p>
+  );
+}
+
 // The general stage control, shared by both fulfillment methods: a badge
 // showing the current stage, and a single "Change Order Status" button that
 // opens ChangeStatusModal — the recovery path for misclicks (undoing an
@@ -342,34 +405,55 @@ function ChangeStatusModal({ status, labels, isSaving, error, onSelect, onClose 
 // remaining one-way action: marking it Picked Up/Delivered, which completes
 // the order and ends this free-editing window. That action stays outside
 // the modal on purpose — it's not one of the freely-correctable stages.
-function OrderStatusCell({ order, method, readOnly, isSaving, error, onSetStatus, onComplete }) {
+// Marking a SHIPPING order as shipped goes through TrackingNumberModal first:
+// picking "Shipped" only opens it, and the status changes when the number is sent.
+function OrderStatusCell({ order, method, readOnly, isSaving, error, onSetStatus, onComplete, onClearError }) {
   const { status } = order;
   const labels = STAGE_LABELS[method];
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isTrackingOpen, setIsTrackingOpen] = useState(false);
+  const isShipping = method === 'shipping';
 
   if (readOnly) {
     return (
       <div className="order-tracking-stage-value">
         {/* An order refunded after pickup is stored as canceled but reads "Refunded". */}
         <StatusBadge status={status} label={isRefundedAfterPickup(order) ? 'Refunded' : labels[status]} />
+        {order.trackingNumber && <TrackingLine trackingNumber={order.trackingNumber} />}
       </div>
     );
   }
 
+  function openTracking() {
+    onClearError();
+    setIsTrackingOpen(true);
+  }
+
+  function closeTracking() {
+    onClearError();
+    setIsTrackingOpen(false);
+  }
+
   return (
     <>
-      {error && !isModalOpen && <p className="order-tracking-action-error">{error}</p>}
+      {error && !isModalOpen && !isTrackingOpen && <p className="order-tracking-action-error">{error}</p>}
       <div className="order-tracking-status-row">
         <StatusBadge status={status} label={labels[status]} />
         <button type="button" onClick={() => setIsModalOpen(true)} disabled={isSaving}>
           Change Order Status
         </button>
       </div>
+      {isShipping && order.trackingNumber && <TrackingLine trackingNumber={order.trackingNumber} />}
       {status === 'ready' && (
         <div className="order-tracking-stage-actions">
           <button type="button" className="order-tracking-confirm-btn" onClick={onComplete} disabled={isSaving}>
             {isSaving ? 'Saving…' : labels.completed}
           </button>
+          {isShipping && (
+            <button type="button" onClick={openTracking} disabled={isSaving}>
+              {order.trackingNumber ? 'Edit tracking number' : 'Add tracking number'}
+            </button>
+          )}
         </div>
       )}
       {isModalOpen && (
@@ -379,10 +463,24 @@ function OrderStatusCell({ order, method, readOnly, isSaving, error, onSetStatus
           isSaving={isSaving}
           error={error}
           onSelect={(stage) => {
-            onSetStatus(stage);
             setIsModalOpen(false);
+            if (isShipping && stage === 'ready') openTracking();
+            else onSetStatus(stage);
           }}
           onClose={() => setIsModalOpen(false)}
+        />
+      )}
+      {isTrackingOpen && (
+        <TrackingNumberModal
+          current={order.trackingNumber}
+          isShipped={status === 'ready'}
+          isSaving={isSaving}
+          error={error}
+          onSubmit={async (trackingNumber) => {
+            // Stays open, showing the reason, if the server refuses it.
+            if (await onSetStatus('ready', trackingNumber)) setIsTrackingOpen(false);
+          }}
+          onClose={closeTracking}
         />
       )}
     </>
@@ -1066,7 +1164,9 @@ function OrderTracking() {
   // ready, any direction, for either fulfillment method. This is the
   // recovery path for misclicks: setting status back to 'placed' undoes an
   // accidental confirm.
-  async function handleSetStatus(orderId, status) {
+  // `trackingNumber` goes with 'ready' on a shipping order. Returns true if the
+  // server saved the change, so the tracking-number popup knows to close.
+  async function handleSetStatus(orderId, status, trackingNumber) {
     setSavingOrderId(orderId);
     setErrorsByOrderId((prev) => ({ ...prev, [orderId]: '' }));
     try {
@@ -1077,16 +1177,18 @@ function OrderTracking() {
           'Content-Type': 'application/json',
           ...(token && { Authorization: `Bearer ${token}` }),
         },
-        body: JSON.stringify({ status }),
+        body: JSON.stringify({ status, trackingNumber }),
       });
       const data = await res.json();
       if (!res.ok) {
         setErrorsByOrderId((prev) => ({ ...prev, [orderId]: data.error || 'Failed to update order status.' }));
-        return;
+        return false;
       }
       setActiveOrders((prev) => prev.map((o) => (o.orderId === orderId ? { ...o, ...data } : o)));
+      return true;
     } catch {
       setErrorsByOrderId((prev) => ({ ...prev, [orderId]: 'Failed to update order status.' }));
+      return false;
     } finally {
       setSavingOrderId(null);
     }
@@ -1254,7 +1356,8 @@ function OrderTracking() {
                 statusCellProps={{
                   isSaving: savingOrderId === order.orderId,
                   error: errorsByOrderId[order.orderId],
-                  onSetStatus: (status) => handleSetStatus(order.orderId, status),
+                  onSetStatus: (status, trackingNumber) => handleSetStatus(order.orderId, status, trackingNumber),
+                  onClearError: () => setErrorsByOrderId((prev) => ({ ...prev, [order.orderId]: '' })),
                   onComplete: () => handleComplete(order.orderId),
                 }}
                 onCancel={() => setCancelingOrderId(order.orderId)}

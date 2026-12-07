@@ -34,8 +34,8 @@ export class Order {
   }
 
   // Shipping isn't available when any item can't be shipped: it needs
-  // refrigeration, or the shop simply doesn't ship it (is_pickup_only, e.g. the
-  // Gobble Bucket). Redeemed rewards carry only is_temperature_controlled, which is
+  // refrigeration, or the shop simply doesn't ship it (is_pickup_only, e.g. a
+  // seasonal bucket). Redeemed rewards carry only is_temperature_controlled, which is
   // why that is checked too.
   get requiresPickup() {
     return this.items.some((item) => item.cookie.is_pickup_only || item.cookie.is_temperature_controlled);
@@ -81,9 +81,9 @@ export class Order {
         // Persisted so sales aggregation (which reads stored orders, not
         // live Cookie instances) can still get the right cookie count for
         // an item whose physicalCookieUnits doesn't match its sizeLabel's
-        // usual unit count — e.g. a gluten-free/sugar-free batch (29, not the
-        // 24 in the legacy table). undefined for items with no cookie count,
-        // same as on Cookie.
+        // usual unit count — e.g. a gluten-free/sugar-free batch (29, or 19
+        // for a special one, not the 24 in the legacy table). undefined for
+        // items with no cookie count, same as on Cookie.
         physicalCookieUnits: item.cookie.physicalCookieUnits,
         // A redeemed reward is saved as one, with what it cost in points per
         // unit, so every screen and email can label it "Redeemed with points"

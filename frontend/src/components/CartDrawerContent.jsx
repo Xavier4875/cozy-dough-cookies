@@ -3,7 +3,7 @@ import { useCart } from '../context/useCart.js';
 import Mascot from './Mascot.jsx';
 import CheckoutForm from './CheckoutForm.jsx';
 import RewardTag from './RewardTag.jsx';
-import { MIN_ORDER_SUBTOTAL, sizeLabelWithMarker, itemPriceText } from '../constants.js';
+import { minimumOrderSubtotal, sizeLabelWithMarker, itemPriceText } from '../constants.js';
 import './CartDrawerContent.css';
 
 // The actual cart data/checkout UI, with no knowledge of whether it's
@@ -11,6 +11,7 @@ import './CartDrawerContent.css';
 // — those shells just wrap this in different positioning/animation chrome.
 function CartDrawerContent() {
   const {
+    products,
     closeCart,
     cart,
     activeOrderId,
@@ -30,6 +31,10 @@ function CartDrawerContent() {
   // rather than living alongside them, so there's never more than one
   // checkout action in flight at a time.
   const [checkoutTarget, setCheckoutTarget] = useState(null);
+
+  // The smallest an order may be right now: the standard half dozen's price, which
+  // changes with the Christmas Sale (the server enforces the same number).
+  const minimumOrder = minimumOrderSubtotal(products);
 
   const pickupOnly =
     checkoutTarget?.type === 'order'
@@ -168,16 +173,16 @@ function CartDrawerContent() {
                       <button
                         className="checkout-order-btn"
                         onClick={() => setCheckoutTarget({ type: 'order', orderId: order.id })}
-                        disabled={checkingOut || order.belowMinimum}
+                        disabled={checkingOut || order.isBelowMinimum(minimumOrder)}
                       >
                         Checkout this order
                       </button>
                     )}
                   </div>
-                  {!order.isEmpty && order.belowMinimum && (
+                  {!order.isEmpty && order.isBelowMinimum(minimumOrder) && (
                     <p className="cart-min-order-note">
-                      Add ${(MIN_ORDER_SUBTOTAL - order.total).toFixed(2)} more to meet the $
-                      {MIN_ORDER_SUBTOTAL.toFixed(2)} order minimum.
+                      Add ${(minimumOrder - order.total).toFixed(2)} more to meet the $
+                      {minimumOrder.toFixed(2)} order minimum.
                     </p>
                   )}
                 </div>
@@ -192,7 +197,7 @@ function CartDrawerContent() {
                 disabled={
                   checkingOut ||
                   cart.isEmpty ||
-                  cart.orders.some((order) => !order.isEmpty && order.belowMinimum)
+                  cart.orders.some((order) => !order.isEmpty && order.isBelowMinimum(minimumOrder))
                 }
               >
                 Checkout all orders

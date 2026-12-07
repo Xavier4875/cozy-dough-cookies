@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useCart } from '../context/useCart.js';
 import { useAuth } from '../context/useAuth.js';
 import CookieGrid from './CookieGrid.jsx';
@@ -7,17 +7,38 @@ import { usePublishHeight } from '../hooks/usePublishHeight.js';
 import { useScrollSpy } from '../hooks/useScrollSpy.js';
 import {
   COOKIE_SIZES as SIZES,
+  SEASONAL_COOKIE_SIZES,
   MENU_CATEGORIES,
   DIETARY_CATEGORIES,
   menuCategoryOf,
 } from '../constants.js';
 
-const SIZE_KEYS = SIZES.map((size) => size.key);
+// The sections of the Seasonal tab, laid out like the Regular tab: Singles, Half Dozens and
+// Full Dozens (only those a seasonal cookie comes in), then the fixed items, such as the Jolly
+// Bucket, last. The fixed items' button and heading are the item's own name when there is just
+// one of them.
+function seasonalSections(seasonalProducts) {
+  const sections = SEASONAL_COOKIE_SIZES.filter((size) => seasonalProducts.some((p) => p[size.flag]));
+  const items = seasonalProducts.filter((p) => p.is_item);
+  if (items.length === 0) return sections;
+  const names = [...new Set(items.map((p) => p.flavor))];
+  return [...sections, { key: 'items', flag: 'is_item', label: names.length === 1 ? names[0] : 'Seasonal Items' }];
+}
+
+// The notice above each gluten-free/sugar-free tier. Batches don't all hold the same number
+// of cookies, so each tier says its own. The number is the one the server sends with the
+// product (and uses for shipping fees), so the notice can't drift from it.
+function batchNote(product, tierLabel) {
+  if (!product.is_batch) return null;
+  const batch = tierLabel ? `${tierLabel.toLowerCase()} batch` : 'batch';
+  return `One ${batch} is about ${product.physicalCookieUnits} cookies.`;
+}
 
 // Everything below the page header on the menu, shared by the desktop Menu
 // and the phone MobileMenu (which differ only in the page's own layout):
 // the Seasonal (when something is in season) / Regular / Gluten-Free /
-// Sugar-Free tabs and, under each, the products.
+// Sugar-Free tabs and, under each, the products. Regular and Seasonal share one
+// layout: a row of buttons that jump to a section for each size.
 // `sizeNavClassName` is the one thing that differs — the class the section
 // nav bar carries in each layout.
 //
@@ -38,6 +59,16 @@ function MenuContent({ sizeNavClassName = 'size-nav' }) {
   const sectionRefs = useRef({});
   const sizeNavRef = useRef(null);
 
+  // The Regular and Seasonal tabs are both laid out as sections with a row of buttons that
+  // jump to them (and highlight the one on screen); the gluten-free/sugar-free tabs are not.
+  const regularProducts = products.filter((p) => menuCategoryOf(p.type) === 'regular');
+  const seasonalProducts = products.filter((p) => menuCategoryOf(p.type) === 'seasonal');
+  const isSeasonal = activeCategory === 'seasonal';
+  const sections = isSeasonal ? seasonalSections(seasonalProducts) : SIZES;
+  const sectionProducts = isSeasonal ? seasonalProducts : regularProducts;
+  const sectionKeyList = sections.map((section) => section.key).join(',');
+  const sectionKeys = useMemo(() => (sectionKeyList ? sectionKeyList.split(',') : []), [sectionKeyList]);
+
   // Publishes size-nav's own height so .size-section's scroll-margin-top
   // (used by scrollIntoView to decide where to stop) reserves exactly the
   // same space the scroll-spy's "stickyBottom" threshold uses — if these
@@ -49,7 +80,7 @@ function MenuContent({ sizeNavClassName = 'size-nav' }) {
   const { activeKey: activeSize, scrollToKey: scrollToSize } = useScrollSpy({
     sectionRefs,
     stickyBoundaryRef: sizeNavRef,
-    keys: SIZE_KEYS,
+    keys: sectionKeys,
   });
 
   // The Regular tab lays products out by COOKIE_SIZES section, so a product
@@ -69,7 +100,6 @@ function MenuContent({ sizeNavClassName = 'size-nav' }) {
     }
   }, [products]);
 
-  const regularProducts = products.filter((p) => menuCategoryOf(p.type) === 'regular');
   const dietary = DIETARY_CATEGORIES[activeCategory];
 
   return (
@@ -89,48 +119,42 @@ function MenuContent({ sizeNavClassName = 'size-nav' }) {
         ))}
       </div>
 
-      {activeCategory === 'seasonal' ? (
-        // Limited-time items: just their cards (each type's own price shows on the
-        // card), with no size sections or notes around them.
-        <ProductArea products={products.filter((p) => menuCategoryOf(p.type) === 'seasonal')} />
-      ) : activeCategory === 'regular' ? (
+      {activeCategory === 'regular' || isSeasonal ? (
         <>
           <div className={sizeNavClassName} ref={sizeNavRef}>
-            {SIZES.map((size) => (
+            {sections.map((section) => (
               <button
-                key={size.key}
+                key={section.key}
                 className={
-                  'size-nav-btn' + (activeSize === size.key ? ' size-nav-btn--active' : '')
+                  'size-nav-btn' + (activeSize === section.key ? ' size-nav-btn--active' : '')
                 }
-                onClick={() => scrollToSize(size.key)}
+                onClick={() => scrollToSize(section.key)}
               >
-                {size.label}
+                {section.label}
               </button>
             ))}
           </div>
 
-          {SIZES.map((size) => (
+          {sections.map((section) => (
             <section
-              key={size.key}
-              ref={(el) => (sectionRefs.current[size.key] = el)}
+              key={`${activeCategory}-${section.key}`}
+              ref={(el) => (sectionRefs.current[section.key] = el)}
               className="size-section"
             >
-              <h2 className="size-section-title">{size.label}</h2>
-              <ProductArea products={regularProducts.filter((p) => p[size.flag])} />
+              <h2 className="size-section-title">{section.label}</h2>
+              <ProductArea products={sectionProducts.filter((p) => p[section.flag])} />
             </section>
           ))}
         </>
       ) : (
-        <>
-          <p className="menu-batch-note">{dietary.batchNote}</p>
-          <ProductArea
-            products={products.filter((p) => menuCategoryOf(p.type) === activeCategory)}
-            typeOrder={dietary.typeOrder}
-            typeLabels={dietary.typeLabels}
-            priceUnitLabel="per batch"
-            pickerHeading={dietary.pickerHeading}
-          />
-        </>
+        <ProductArea
+          products={products.filter((p) => menuCategoryOf(p.type) === activeCategory)}
+          typeOrder={dietary.typeOrder}
+          typeLabels={dietary.typeLabels}
+          priceUnitLabel="per batch"
+          tierNote={batchNote}
+          pickerHeading={dietary.pickerHeading}
+        />
       )}
     </>
   );
@@ -138,7 +162,7 @@ function MenuContent({ sizeNavClassName = 'size-nav' }) {
 
 // One block of products: the ordinary cards first, then any flavor-picker
 // cards. The optional props are CookieGrid's own, passed straight through.
-function ProductArea({ products, typeOrder, typeLabels, priceUnitLabel, pickerHeading }) {
+function ProductArea({ products, typeOrder, typeLabels, priceUnitLabel, tierNote, pickerHeading }) {
   const {
     addCookieToActiveOrder,
     removeCookieFromActiveOrder,
@@ -155,6 +179,7 @@ function ProductArea({ products, typeOrder, typeLabels, priceUnitLabel, pickerHe
         typeOrder={typeOrder}
         typeLabels={typeLabels}
         priceUnitLabel={priceUnitLabel}
+        tierNote={tierNote}
         addCookieToActiveOrder={addCookieToActiveOrder}
         removeCookieFromActiveOrder={removeCookieFromActiveOrder}
         qtyInActiveOrder={qtyInActiveOrder}

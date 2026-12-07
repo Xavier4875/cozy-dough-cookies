@@ -2,6 +2,7 @@ import { useState } from 'react';
 import RewardTag from './RewardTag.jsx';
 import { sizeLabelWithMarker, isRewardItem, itemPriceText } from '../constants.js';
 import { isRefundedAfterPickup } from '../orderRefund.js';
+import { uspsTrackingUrl } from '../tracking.js';
 import './OrderHistoryList.css';
 
 function formatOrderDate(isoString) {
@@ -136,6 +137,15 @@ function OrderCard({ order }) {
       {order.fulfillment?.method === 'shipping' && order.fulfillment.shippingAddress && (
         <p className="receipt-order-pickup">
           Shipping to: {formatShippingAddress(order.fulfillment.shippingAddress)}
+        </p>
+      )}
+      {/* Added by staff when the order ships; the same number is in the "shipped" email. */}
+      {order.fulfillment?.method === 'shipping' && order.trackingNumber && (
+        <p className="receipt-order-pickup receipt-order-tracking">
+          Tracking number:{' '}
+          <a href={uspsTrackingUrl(order.trackingNumber)} target="_blank" rel="noreferrer">
+            {order.trackingNumber}
+          </a>
         </p>
       )}
       {order.fulfillment?.addressVerified === false && (

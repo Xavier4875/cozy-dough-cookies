@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import ImagePlaceholder from './ImagePlaceholder.jsx';
+import SalePrice from './SalePrice.jsx';
 import BucketFlavorModal from './BucketFlavorModal.jsx';
 import { cookieImageFor } from '../cookieImages.js';
 import './CookieGrid.css';
@@ -26,6 +27,7 @@ function CozyDoughBucketCard({ title, bucketProducts, addCookieToActiveOrder, qt
 
   return (
     <div className={'cookie-card' + (allSoldOut ? ' cookie-card--sold-out' : '')}>
+      {bucketProducts[0].onSale && <span className="cookie-sale-tag">Sale</span>}
       <div className="cookie-card-body">
         {allSoldOut && <p className="cookie-sold-out-badge">Sold Out</p>}
         {imageSrc ? (
@@ -34,7 +36,9 @@ function CozyDoughBucketCard({ title, bucketProducts, addCookieToActiveOrder, qt
           <ImagePlaceholder label={title} aspectRatio="1 / 1" />
         )}
         <p className="cookie-flavor">{title}</p>
-        <p className="cookie-price">${bucketProducts[0].price.toFixed(2)}</p>
+        <p className="cookie-price">
+          <SalePrice product={bucketProducts[0]} />
+        </p>
         <p className="cookie-temp-note">Temperature Controlled: Pickup Required</p>
         {inOrder > 0 && <p className="cookie-description">In this order: {inOrder}</p>}
         <button

@@ -80,3 +80,8 @@
   font-size: 0.9rem;
   margin: 0 0 0.5rem;
 }
+
+/* A tracking number is one long unbroken string: let it wrap on a narrow phone. */
+.receipt-order-tracking a {
+  overflow-wrap: anywhere;
+}

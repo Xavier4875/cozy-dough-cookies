@@ -20,9 +20,11 @@ const COOKIE_ALLERGENS = [
   ['Oatmeal Cream Pies', 'Wheat, milk, eggs'],
   ['Cozy Rolls', 'Wheat, milk'],
   ['Cozy Maple Sugar Cookie Dippers', 'Wheat, milk, eggs'],
-  // A fixed mix (chocolate chip, monster and signature sugar cookies), so this is the
-  // combined list of those three rows above — nothing varies by selection.
-  ['Gobble Bucket (chocolate chip, monster & sugar cookies)', 'Wheat, milk, eggs, soy'],
+  ['Chocolate Peppermint Cookies', 'Wheat, milk, eggs, soy'],
+  ['Sugar Cookies', 'Wheat, milk, eggs'],
+  ['Gingerbread Cookies', 'Wheat, milk, eggs'],
+  ['Peanut Butter Blossom Cookies', 'Wheat, milk, eggs, peanuts, soy'],
+  ['Jolly Bucket (chocolate chip, sugar & monster cookies)', 'Wheat, milk, eggs, soy'],
 ];
 
 function Nutrition() {

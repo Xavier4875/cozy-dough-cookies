@@ -29,8 +29,9 @@ export const SHIPPING_FEE_MEDIUM = 24;
 export const SHIPPING_FEE_LARGE = 30;
 export const UNITS_PER_SIZE = { single: 1, half_dozen: 6, full_dozen: 12, batch: 29 };
 
-// Smallest subtotal (pre-shipping) a single order may check out with.
-export const MIN_ORDER_SUBTOTAL = 12;
+// The smallest subtotal (pre-shipping) an order may check out with is not a fixed number any
+// more: it is the price of a standard half dozen ($12.00 normally, $10.00 during the Christmas
+// Sale), worked out by minimumOrderSubtotal() in checkout/rules.js.
 
 // USPS/IP rate limiting defaults (env-overridable at each call site)
 export const USPS_RATE_LIMIT_MAX_CALLS_DEFAULT = 60;

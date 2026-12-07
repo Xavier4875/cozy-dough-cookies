@@ -9,6 +9,7 @@ import {
   escapeHtml,
   formatMoney,
 } from './format.js';
+import { uspsTrackingUrl } from '../shipping/tracking.js';
 
 // Fulfillment info line(s) for an order-status email — same shape whether
 // it's a text array-of-lines or an HTML paragraph string, so both builders
@@ -172,15 +173,31 @@ export function buildRefundEmail({ contact, order, refund, pointsReturned = 0 })
 // the amount and when to expect it. `pointsReturned` (reward points the order
 // had spent, given back on cancel) adds a line saying so — only that side is
 // worth telling the customer; points taken back are just the earnings of an
-// order that no longer exists.
-export function buildStatusChangeEmail({ contact, method, status, order, refund, pointsReturned = 0 }) {
-  const message = STATUS_MESSAGES[method]?.[status];
-  if (!message) return null;
+// order that no longer exists. `trackingNumber` (the "shipped" email of a
+// shipping order) adds the number and a link to USPS's tracking page;
+// `trackingUpdated` is for staff correcting the number of an order that had
+// already shipped, so the email says that instead of "has shipped" again.
+export function buildStatusChangeEmail({
+  contact,
+  method,
+  status,
+  order,
+  refund,
+  pointsReturned = 0,
+  trackingNumber,
+  trackingUpdated = false,
+}) {
+  const stageMessage = STATUS_MESSAGES[method]?.[status];
+  if (!stageMessage) return null;
+  const shipped = method === 'shipping' && status === 'ready' && Boolean(trackingNumber);
+  const message = shipped && trackingUpdated ? 'The tracking number for your order has been updated.' : stageMessage;
   const { refundLine, pointsLine } = refundAndPointsLines(refund, pointsReturned);
+  const trackingUrl = shipped ? uspsTrackingUrl(trackingNumber) : null;
 
   const textLines = [
     `Hi ${contact.firstName},`,
     message,
+    ...(shipped ? [`Tracking number: ${trackingNumber}\nTrack your package: ${trackingUrl}`] : []),
     ...(refundLine ? [refundLine] : []),
     ...(pointsLine ? [pointsLine] : []),
     ...fulfillmentLinesText(order.fulfillment, status),
@@ -190,6 +207,11 @@ export function buildStatusChangeEmail({ contact, method, status, order, refund,
   const htmlParagraphs = [
     `Hi ${contact.firstName},`,
     escapeHtml(message),
+    ...(shipped
+      ? [
+          `Tracking number: <strong>${escapeHtml(trackingNumber)}</strong><br><a href="${escapeHtml(trackingUrl)}">Track your package on USPS.com</a>`,
+        ]
+      : []),
     ...(refundLine ? [escapeHtml(refundLine)] : []),
     ...(pointsLine ? [escapeHtml(pointsLine)] : []),
     fulfillmentParagraphHtml(order.fulfillment, status),

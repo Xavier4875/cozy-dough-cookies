@@ -1,6 +1,7 @@
 import { Routes, Route } from 'react-router-dom';
 import NavBar from './components/NavBar.jsx';
 import MobileNavBar from './components/MobileNavBar.jsx';
+import ScrollToTop from './components/ScrollToTop.jsx';
 import CartDrawer from './components/CartDrawer.jsx';
 import MobileCartDrawer from './components/MobileCartDrawer.jsx';
 import AccountDrawer from './components/AccountDrawer.jsx';
@@ -26,6 +27,7 @@ function App() {
 
   return (
     <div className="app">
+      <ScrollToTop />
       {isMobile ? <MobileNavBar /> : <NavBar />}
       <main className="page-container">
         <Routes>

@@ -54,6 +54,7 @@ import { minimumOrderError, rewardsBalanceError } from './checkout/rules.js';
 import { placeFreeOrders } from './checkout/freeCheckout.js';
 import { PICKUP_NOTICE_VERSION } from './pickup/notice.js';
 import { validateAddress } from './shipping/usps.js';
+import { normalizeTrackingNumber } from './shipping/tracking.js';
 import { enqueue as enqueueAddressRetry } from './shipping/retryQueue.js';
 import { enqueue as enqueueEarnRetry } from './rewards/earnRetryQueue.js';
 import { checkIpRateLimit } from './shipping/ipRateLimit.js';
@@ -1247,8 +1248,8 @@ function aggregateSales(orders, externalSales) {
       itemTotals.set(itemKey, itemEntry);
 
       // physicalCookieUnits (persisted per-item — see Order.js) wins when
-      // present, since a batch's real count (29) differs from the legacy
-      // SIZE_LABEL_UNITS entry. Falls back to that table for anything
+      // present, since a batch's real count (29, or 19 for a special one)
+      // differs from the legacy SIZE_LABEL_UNITS entry. Falls back to that table for anything
       // persisted before that field existed.
       // Items with no cookie count at all (e.g. Cozy Dough Buckets, Cozy
       // Rolls) are left out of this ranking entirely — they still show in
@@ -1523,6 +1524,18 @@ app.post(
       if (order.status === 'completed' || order.status === 'canceled') {
         return res.status(400).json({ error: 'This order can no longer be edited.' });
       }
+      // Marking a SHIPPING order as shipped needs its tracking number (see
+      // shipping/tracking.js). Sending 'ready' again for an order that is
+      // already shipped is how staff correct the number.
+      const isShipping = order.fulfillment.method === 'shipping';
+      const trackingNumber =
+        isShipping && status === 'ready' ? normalizeTrackingNumber(req.body.trackingNumber) : null;
+      if (isShipping && status === 'ready' && !trackingNumber) {
+        return res.status(400).json({
+          error: 'Enter a valid tracking number (letters and numbers from the shipping label) to mark this order as shipped.',
+        });
+      }
+      const alreadyShipped = isShipping && status === 'ready' && order.status === 'ready';
       const now = new Date().toISOString();
       const updates = { status };
       if (status === 'placed') {
@@ -1533,11 +1546,27 @@ app.post(
         updates.readyAt = null;
       } else {
         updates.confirmedAt = order.confirmedAt || now;
-        updates.readyAt = now;
+        // Correcting the number keeps the time the order actually shipped.
+        updates.readyAt = (alreadyShipped && order.readyAt) || now;
       }
+      // Kept beside `fulfillment`, not inside it: other writes replace that whole
+      // object. Moving a shipping order back to an earlier stage drops it.
+      if (isShipping) updates.trackingNumber = trackingNumber;
       await setOrderStatus(req.params.id, updates);
 
-      const email = buildStatusChangeEmail({ contact: order.contact, method: order.fulfillment.method, status, order });
+      // Re-sending the same number for an already shipped order changes
+      // nothing, so the customer isn't emailed about it again.
+      const nothingNew = alreadyShipped && order.trackingNumber === trackingNumber;
+      const email = nothingNew
+        ? null
+        : buildStatusChangeEmail({
+            contact: order.contact,
+            method: order.fulfillment.method,
+            status,
+            order,
+            trackingNumber,
+            trackingUpdated: alreadyShipped && Boolean(order.trackingNumber),
+          });
       if (email) {
         try {
           await sendEmail(order.contact.email, email.subject, email.text, email.html);

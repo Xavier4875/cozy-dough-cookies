@@ -22,7 +22,7 @@ export const PICKUP_EXTENDED_NOTICE_MS = 48 * 60 * 60 * 1000;
 // refuses any other value and saves it on the order as proof of what was agreed
 // to. Must equal PICKUP_NOTICE_VERSION in backend/pickup/notice.js, where the
 // wording of each version is kept — change both together, with the notice text.
-export const PICKUP_NOTICE_VERSION = '2026-11-19';
+export const PICKUP_NOTICE_VERSION = '2026-12-02';
 
 // Shipping address format
 export const ZIP_RE = /^\d{5}(-\d{4})?$/;
@@ -94,8 +94,18 @@ export const SHIPPING_FEE_MEDIUM = 24;
 export const SHIPPING_FEE_LARGE = 30;
 export const UNITS_PER_SIZE = { single: 1, half_dozen: 6, full_dozen: 12, batch: 29 };
 
-// Smallest subtotal (pre-shipping) a single order may check out with.
-export const MIN_ORDER_SUBTOTAL = 12;
+// The smallest subtotal (pre-shipping) a single order may check out with: the price of a
+// standard half dozen, so a half dozen can always be bought on its own. That is $12.00 on the
+// regular menu and $10.00 while the Christmas Sale is on, and it returns to $12.00 when the sale
+// ends. The server enforces the same rule (minimumOrderSubtotal in backend/checkout/rules.js).
+// The menu carries every product's CURRENT price, so the number is read from it, which keeps
+// the cart and the server in step with nothing extra to maintain. The fallback is only used
+// in the moment before the menu has loaded (an empty cart can't be checked out anyway).
+export const FALLBACK_MIN_ORDER_SUBTOTAL = 12;
+export function minimumOrderSubtotal(products) {
+  const halfDozen = products?.find((p) => p.type === 'standard' && p.is_half_dozen);
+  return halfDozen ? halfDozen.price : FALLBACK_MIN_ORDER_SUBTOTAL;
+}
 
 // Navigation tabs (shared between NavBar.jsx and MobileNavBar.jsx)
 export const NAV_TABS = [
@@ -120,12 +130,20 @@ export const COOKIE_SIZES = [
   { key: 'cozy_rolls', flag: 'is_cozy_rolls', label: 'Cozy Rolls' },
 ];
 
+// The Seasonal tab has the same section buttons as the Regular tab for the cookies it sells
+// by the single, half dozen and full dozen (the first three COOKIE_SIZES), then one more
+// section at the bottom for its fixed items such as the Jolly Bucket (built in MenuContent.jsx).
+export const SEASONAL_COOKIE_SIZES = COOKIE_SIZES.filter((size) =>
+  ['single', 'half_dozen', 'full_dozen'].includes(size.key)
+);
+
 // Top-level menu category tabs (used by MenuContent.jsx).
 // 'regular' uses the COOKIE_SIZES-driven layout above; the dietary
 // categories are a different shape entirely — no single/half/full dozen,
-// only whole batches (about 29 cookies each) plus their own Cozy Dough
-// Bucket — so they're driven by DIETARY_CATEGORIES instead, keyed the same
-// way as MENU_CATEGORIES' non-'regular' keys.
+// only whole batches (about 29 cookies for a standard one, 19 for a special
+// one) plus their own Cozy Dough Bucket — so they're driven by
+// DIETARY_CATEGORIES instead, keyed the same way as MENU_CATEGORIES'
+// non-'regular' keys.
 // Regular is first and is the tab the menu opens on. 'seasonal' sits right after it,
 // but MenuContent only shows that tab while at least one seasonal product exists, so
 // out of season the menu looks exactly as it did before.
@@ -142,20 +160,19 @@ export const MENU_CATEGORIES = [
 // below the batches. This is just the display-side mirror of that, same
 // reasoning as the constants above (no shared package between
 // frontend/backend). `typeOrder`/`typeLabels` order and name the batch tiers
-// (any other type in the category still shows, after these). `batchNote` is
-// shown at the top of that tab, and `pickerHeading` is the heading over the
-// picker cards below the batches.
+// (any other type in the category still shows, after these), and
+// `pickerHeading` is the heading over the picker cards below the batches. The
+// "One ... batch is about N cookies" notice above each tier is built in
+// MenuContent.jsx from the count the server sends with the product.
 export const DIETARY_CATEGORIES = {
   gluten_free: {
     typeOrder: ['gluten_free_standard', 'gluten_free_special'],
     typeLabels: { gluten_free_standard: 'Standard', gluten_free_special: 'Special' },
-    batchNote: 'One batch is about 29 cookies.',
     pickerHeading: 'Buckets',
   },
   sugar_free: {
     typeOrder: ['sugar_free_standard', 'sugar_free_special'],
     typeLabels: { sugar_free_standard: 'Standard', sugar_free_special: 'Special' },
-    batchNote: 'One batch is about 29 cookies.',
     pickerHeading: 'Buckets',
   },
 };

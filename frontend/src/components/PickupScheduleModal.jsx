@@ -340,7 +340,8 @@ function PickupScheduleModal({ isOpen, orders = [], onCancel, onConfirm }) {
             </p>
             {/* The last thing read before the order is placed. Mirrors the pickup
                 rules on the Policy page (confirmation first; 24 hours after the
-                confirmed time, then forfeited with no refund) — keep the two in step. */}
+                confirmed time, then forfeited with no refund; all sales final) — keep the two
+                in step. */}
             <div className="pickup-schedule-request-notice" role="note">
               <p className="pickup-schedule-request-notice-title">
                 Please read before placing your order
@@ -356,6 +357,10 @@ function PickupScheduleModal({ isOpen, orders = [], onCancel, onConfirm }) {
                 picked up and we haven&apos;t heard from you by then, the order will be
                 forfeited with <strong>no refund</strong>. We&apos;d hate for that to happen, so
                 just reach out if your plans change!
+              </p>
+              <p>
+                <strong>All sales are final.</strong> Due to the perishable nature of our
+                products, there will be no refunds.
               </p>
             </div>
             <label className="pickup-schedule-ack">

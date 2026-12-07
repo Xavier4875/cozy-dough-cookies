@@ -24,9 +24,15 @@ const FLAVOR_TO_FILENAME = {
   'Cozy Rolls': 'cozy-rolls.jpg',
   // One photo shared by all three Cozy Dough Bucket cards (regular, gluten-free, sugar-free).
   'Cozy Dough Bucket': 'cozy-dough-bucket.jpg',
-  // Seasonal. Until a file with this name is added to src/cookie-images/ the
-  // Gobble Bucket card shows the placeholder; any of .jpg/.jpeg/.png/.webp works.
-  'Gobble Bucket': 'gobble-bucket.jpg',
+  // Seasonal items go here. Until a file with that name is in src/cookie-images/ the card
+  // shows the placeholder; .jpg/.jpeg/.png/.webp all work.
+  // (The retired Gobble Bucket's photo, gobble-bucket.jpg, is still in that folder.)
+  'Jolly Bucket': 'jolly-bucket.jpg',
+  // The seasonal cookie flavors.
+  'Chocolate Peppermint': 'chocolate-peppermint.jpg',
+  Sugar: 'sugar.jpg',
+  Gingerbread: 'gingerbread.jpg',
+  'Peanut Butter Blossom': 'peanut-butter-blossom.jpg',
 };
 
 // Other extensions tried when the listed file isn't there, so a photo saved as

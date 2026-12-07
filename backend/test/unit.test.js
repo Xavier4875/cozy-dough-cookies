@@ -12,10 +12,10 @@
 import { describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { Cookie, isDietaryRestrictedType, dietaryMarker } from '../models/Cookie.js';
+import { Cookie, SALE, isDietaryRestrictedType, dietaryMarker } from '../models/Cookie.js';
 import { Order } from '../models/Order.js';
 import { Cart } from '../models/Cart.js';
-import { minimumOrderError, rewardsBalanceError } from '../checkout/rules.js';
+import { minimumOrderError, minimumOrderSubtotal, rewardsBalanceError } from '../checkout/rules.js';
 import { REWARDS_CATALOG, getReward } from '../rewards/catalog.js';
 import { allocateEarnedPoints, allocateSpentPoints, pointsToReverse } from '../rewards/points.js';
 import { PICKUP_NOTICE_VERSION, PICKUP_NOTICES } from '../pickup/notice.js';
@@ -32,10 +32,12 @@ import {
 } from '../email/format.js';
 import { buildReceiptEmail } from '../email/receipt.js';
 import { buildStatusChangeEmail, buildRefundEmail, buildPickupTimeEmail } from '../email/orderStatusEmail.js';
+import { normalizeTrackingNumber } from '../shipping/tracking.js';
 import { buildFreeOrderRecords, CHECKOUT_KEY_RE } from '../checkout/freeCheckout.js';
 // A plain helper from the website's code (no React, no imports), tested here with the rest.
 import { buildBillingDetails } from '../../frontend/src/stripe/billingDetails.js';
 import { PAYMENT_ELEMENT_OPTIONS } from '../../frontend/src/stripe/paymentElementOptions.js';
+import { minimumOrderSubtotal as websiteMinimum } from '../../frontend/src/constants.js';
 import {
   EMAIL_RE,
   ZIP_RE,
@@ -52,6 +54,20 @@ import {
   IP_RATE_LIMIT_MAX_CALLS_DEFAULT,
   IP_RATE_LIMIT_WINDOW_MS_DEFAULT,
 } from '../constants.js';
+
+// The Christmas Sale is switched on in the real catalog (see SALE in models/Cookie.js). Nearly
+// everything below is about the regular menu and the rules around it, so these tests run with
+// the sale OFF; the "Christmas sale" tests further down switch it on for their own duration with
+// withSale() and always put it back.
+SALE.active = false;
+function withSale(check) {
+  SALE.active = true;
+  try {
+    return check();
+  } finally {
+    SALE.active = false;
+  }
+}
 
 // These modules read their limits from the environment when they load, so make
 // sure a developer's own settings can't change what the tests expect.
@@ -72,6 +88,20 @@ const { parseAddressList, fromHeader, staffRecipients } = await import('../email
 // ---------------------------------------------------------------------------
 
 const cookie = (type, flavor, size) => new Cookie(type, flavor, size);
+
+// A stand-in seasonal item that exists only in these tests, so the seasonal machinery stays
+// tested whatever is (or is not) in season. Same shape as a real Cookie.TYPES entry.
+const STAND_IN = 'seasonal_test_item';
+Cookie.TYPES[STAND_IN] = {
+  prices: { item: 40.0 },
+  flavors: ['Test Season Bucket'],
+  sizes: ['item'],
+  itemLabel: 'Assorted Test Flavors',
+  description: 'A seasonal item used only by the tests.',
+  pickupOnly: true,
+  priceOnCard: true,
+};
+const seasonalItem = () => cookie(STAND_IN, 'Test Season Bucket', 'item');
 
 // A redeemed reward the way checkout folds it into an order (see backend/index.js).
 function rewardItem(overrides = {}) {
@@ -141,23 +171,29 @@ describe('Cookie (menu items)', () => {
     assert.equal(cookie('standard', 'Monster', 'single').price, 2.5);
     assert.equal(cookie('standard', 'Monster', 'half_dozen').price, 12);
     assert.equal(cookie('standard', 'Monster', 'full_dozen').price, 24);
-    assert.equal(cookie('special', 'Brownie', 'single').price, 3.5);
+    assert.equal(cookie('special', 'Brownie', 'single').price, 3);
     assert.equal(cookie('special', 'Brownie', 'half_dozen').price, 18);
     assert.equal(cookie('special', 'Brownie', 'full_dozen').price, 36);
     assert.equal(cookie('premium', 'Oatmeal Cream Pie', 'single').price, 7);
     assert.equal(cookie('cozy_rolls', 'Cozy Rolls', 'cozy_rolls').price, 32);
   });
 
-  it('sells gluten-free and sugar-free only as a batch of 29 cookies', () => {
+  it('sells gluten-free and sugar-free only as a batch: 29 cookies for a standard one, 19 for a special one', () => {
     const gf = cookie('gluten_free_standard', 'Monster', 'batch');
     const gfSpecial = cookie('gluten_free_special', 'Brownie', 'batch');
     const sf = cookie('sugar_free_standard', 'Butter', 'batch');
+    const sfSpecial = cookie('sugar_free_special', 'Strawberry Cheesecake', 'batch');
     assert.equal(gf.price, 80);
     assert.equal(gfSpecial.price, 95);
     assert.equal(sf.price, 80);
     assert.equal(gf.sizeLabel, 'Batch');
     assert.equal(gf.is_batch, true);
     assert.equal(gf.physicalCookieUnits, 29);
+    assert.equal(sf.physicalCookieUnits, 29);
+    assert.equal(gfSpecial.physicalCookieUnits, 19);
+    assert.equal(sfSpecial.physicalCookieUnits, 19);
+    // The website gets the count with the product, for its batch notice and shipping preview.
+    assert.equal(gfSpecial.toJSON().physicalCookieUnits, 19);
   });
 
   it('names a Cozy Dough Bucket by its type and shows the flavor as its detail', () => {
@@ -171,24 +207,78 @@ describe('Cookie (menu items)', () => {
     assert.equal(bucket.physicalCookieUnits, undefined);
   });
 
-  it('describes the Gobble Bucket exactly as the menu shows it', () => {
-    const gobble = cookie('seasonal_gobble_bucket', 'Gobble Bucket', 'item');
-    assert.equal(gobble.id, 'seasonal_gobble_bucket:gobble-bucket:item');
-    assert.equal(gobble.price, 40);
-    assert.equal(gobble.sizeLabel, 'Chocolate Chip, Monster & Sugar');
-    assert.equal(gobble.menuDescription, 'A mix of mini chocolate chip, monster, and sugar cookies.');
-    assert.equal(gobble.is_item, true);
-    assert.equal(gobble.priceOnCard, true);
-    assert.equal(gobble.is_sold_out, false);
-    // Never shipped, so no box size depends on it.
-    assert.equal(gobble.physicalCookieUnits, undefined);
+  it('no longer offers the Gobble Bucket, and has the seasonal cookies and the Jolly Bucket as its seasonal products', () => {
+    assert.equal(Cookie.TYPES.seasonal_gobble_bucket, undefined);
+    assert.throws(() => cookie('seasonal_gobble_bucket', 'Gobble Bucket', 'item'), /Unknown cookie type/);
+    // The website shows the Seasonal tab while a seasonal_ type exists. Update this when the season changes.
+    const realSeasonal = Object.keys(Cookie.TYPES).filter((type) => type.startsWith('seasonal_') && type !== STAND_IN);
+    assert.deepEqual(realSeasonal, ['seasonal_cookie', 'seasonal_jolly_bucket']);
+    assert.ok(!Object.values(Cookie.TYPES).some((info) => info.flavors.includes('Gobble Bucket')));
   });
 
-  it('marks refrigerated items and the Gobble Bucket as pickup only, and ordinary cookies as shippable', () => {
-    const gobble = cookie('seasonal_gobble_bucket', 'Gobble Bucket', 'item');
+  it('sells the seasonal flavors as a single, half dozen and full dozen at the standard cookie prices, sale on or off', () => {
+    const flavors = ['Chocolate Peppermint', 'Sugar', 'Gingerbread', 'Peanut Butter Blossom'];
+    assert.deepEqual(Cookie.TYPES.seasonal_cookie.flavors, flavors);
+    assert.deepEqual(Cookie.TYPES.seasonal_cookie.sizes, ['single', 'half_dozen', 'full_dozen']);
+    const priceOf = (type, flavor, size) => cookie(type, flavor, size).price;
+    const same = () => {
+      for (const flavor of flavors) {
+        for (const size of ['single', 'half_dozen', 'full_dozen']) {
+          const seasonal = cookie('seasonal_cookie', flavor, size);
+          const standard = cookie('standard', 'Monster', size);
+          assert.deepEqual([seasonal.price, seasonal.regularPrice, seasonal.onSale], [standard.price, standard.regularPrice, standard.onSale], `${flavor} ${size}`);
+        }
+      }
+    };
+    same(); // regular prices: $2.50 / $12 / $24
+    assert.deepEqual(['single', 'half_dozen', 'full_dozen'].map((size) => priceOf('seasonal_cookie', 'Gingerbread', size)), [2.5, 12, 24]);
+    withSale(() => {
+      same(); // sale prices: $2 / $10 / $19
+      assert.deepEqual(['single', 'half_dozen', 'full_dozen'].map((size) => priceOf('seasonal_cookie', 'Gingerbread', size)), [2, 10, 19]);
+    });
+    // Ordinary cookies: they count toward shipping boxes, can be shipped, and are not a fixed item.
+    const half = cookie('seasonal_cookie', 'Sugar', 'half_dozen');
+    assert.equal(orderOf([half, 2]).physicalCookieCount, 12);
+    assert.equal(orderOf([half, 2]).requiresPickup, false);
+    assert.equal(half.is_item, false);
+    assert.equal(half.id, 'seasonal_cookie:sugar:half_dozen');
+  });
+
+  it('sells the Jolly Bucket at $30, pickup only, with its note about the 20 mini cookies, sale on or off', () => {
+    const check = () => {
+      const jolly = cookie('seasonal_jolly_bucket', 'Jolly Bucket', 'item');
+      assert.equal(jolly.price, 30);
+      assert.equal(jolly.onSale, false);
+      assert.equal(jolly.toJSON().regularPrice, null);
+      assert.equal(jolly.menuDescription, 'A mix of 20 mini chocolate chip, sugar, and monster cookies.');
+      assert.equal(jolly.sizeLabel, 'Chocolate Chip, Sugar & Monster');
+      assert.equal(jolly.is_pickup_only, true);
+      assert.equal(jolly.is_temperature_controlled, false);
+      assert.equal(jolly.priceOnCard, true);
+      assert.equal(jolly.physicalCookieUnits, undefined);
+    };
+    check();
+    withSale(check);
+  });
+
+  it('describes a seasonal item the way the menu shows it', () => {
+    const item = seasonalItem();
+    assert.equal(item.id, 'seasonal_test_item:test-season-bucket:item');
+    assert.equal(item.price, 40);
+    assert.equal(item.sizeLabel, 'Assorted Test Flavors');
+    assert.equal(item.menuDescription, 'A seasonal item used only by the tests.');
+    assert.equal(item.is_item, true);
+    assert.equal(item.priceOnCard, true);
+    assert.equal(item.is_sold_out, false);
+    // Not individual cookies, so no box size depends on it.
+    assert.equal(item.physicalCookieUnits, undefined);
+  });
+
+  it('marks refrigerated items and a pickup-only seasonal item as pickup only, and ordinary cookies as shippable', () => {
+    const item = seasonalItem();
     // Not refrigerated, but the shop does not ship it.
-    assert.equal(gobble.is_temperature_controlled, false);
-    assert.equal(gobble.is_pickup_only, true);
+    assert.equal(item.is_temperature_controlled, false);
+    assert.equal(item.is_pickup_only, true);
 
     for (const refrigerated of [
       cookie('special', 'Strawberry Cheesecake', 'half_dozen'),
@@ -257,10 +347,10 @@ describe('Order', () => {
     order.addCookie(single);
     assert.equal(order.items.length, 2);
     assert.equal(order.items[0].qty, 3);
-    assert.equal(order.total, 3 * 12 + 3.5); // three half dozens at $12 and one special single at $3.50
+    assert.equal(order.total, 3 * 12 + 3); // three half dozens at $12 and one special single at $3
   });
 
-  it('counts physical cookies by box size, and leaves buckets, rolls and the Gobble Bucket out', () => {
+  it('counts physical cookies by box size, and leaves buckets, rolls and seasonal items out', () => {
     const order = orderOf(
       [cookie('standard', 'Monster', 'single'), 1], // 1
       [cookie('standard', 'Monster', 'half_dozen'), 2], // 12
@@ -268,7 +358,7 @@ describe('Order', () => {
       [cookie('gluten_free_standard', 'Monster', 'batch'), 1], // 29
       [cookie('bucket', 'Monster', 'bucket'), 2], // not cookies
       [cookie('cozy_rolls', 'Cozy Rolls', 'cozy_rolls'), 1], // not cookies
-      [cookie('seasonal_gobble_bucket', 'Gobble Bucket', 'item'), 3] // not cookies
+      [seasonalItem(), 3] // not cookies
     );
     assert.equal(order.physicalCookieCount, 1 + 12 + 12 + 29);
   });
@@ -291,15 +381,27 @@ describe('Order', () => {
     assert.equal(SHIPPING_FEE_LARGE, 30);
   });
 
+  it('sizes the shipping box by what a batch really holds', () => {
+    const dozen = cookie('standard', 'Monster', 'full_dozen');
+    const special = orderOf([cookie('gluten_free_special', 'Brownie', 'batch'), 1], [dozen, 1]);
+    assert.equal(special.physicalCookieCount, 19 + 12);
+    assert.equal(special.shippingFee, SHIPPING_FEE_MEDIUM);
+    const standard = orderOf([cookie('gluten_free_standard', 'Monster', 'batch'), 1], [dozen, 1]);
+    assert.equal(standard.physicalCookieCount, 29 + 12);
+    assert.equal(standard.shippingFee, SHIPPING_FEE_LARGE);
+    // Two special batches (38) are still over the medium box.
+    assert.equal(orderOf([cookie('sugar_free_special', 'Brownie', 'batch'), 2]).shippingFee, SHIPPING_FEE_LARGE);
+  });
+
   it('requires pickup when any item is refrigerated or pickup only, but not for ordinary cookies', () => {
     const plain = cookie('standard', 'Monster', 'half_dozen');
-    const gobble = cookie('seasonal_gobble_bucket', 'Gobble Bucket', 'item');
+    const item = seasonalItem();
     const rolls = cookie('cozy_rolls', 'Cozy Rolls', 'cozy_rolls');
     assert.equal(orderOf([plain, 2]).requiresPickup, false);
-    assert.equal(orderOf([gobble, 1]).requiresPickup, true);
+    assert.equal(orderOf([item, 1]).requiresPickup, true);
     assert.equal(orderOf([rolls, 1]).requiresPickup, true);
     // One pickup-only item makes the whole order pickup only.
-    assert.equal(orderOf([plain, 1], [gobble, 1]).requiresPickup, true);
+    assert.equal(orderOf([plain, 1], [item, 1]).requiresPickup, true);
     // A redeemed reward carries only the refrigeration flag, and that is enough.
     assert.equal(orderOf([rewardItem({ is_temperature_controlled: true }), 1]).requiresPickup, true);
   });
@@ -414,9 +516,9 @@ describe('Rewards catalog', () => {
   it('costs 25 points per menu dollar, except the two singles that are pinned to 50 and 75', () => {
     assert.equal(find('standard-single').points, 50);
     assert.equal(find('special-single').points, 75);
-    // Pinned: they stay 50 and 75 even though 25 points per menu dollar would now give 62.5 and 87.5.
+    // Pinned: the standard single stays 50 even though 25 points per menu dollar would now give
+    // 62.5. (At $3 the special single's formula cost happens to equal its pinned 75.)
     assert.notEqual(find('standard-single').points, Cookie.TYPES.standard.prices.single * 25);
-    assert.notEqual(find('special-single').points, Cookie.TYPES.special.prices.single * 25);
     assert.equal(find('premium-single').points, 7 * 25);
     assert.equal(find('standard-dozen').points, 24 * 25);
     assert.equal(find('special-dozen').points, 36 * 25);
@@ -489,8 +591,24 @@ describe('Pickup notice', () => {
     const notice = PICKUP_NOTICES[PICKUP_NOTICE_VERSION];
     assert.ok(notice, 'the current version has no entry, so no order could match its wording');
     assert.equal(notice.heading, 'Please read before placing your order');
-    assert.equal(notice.paragraphs.length, 2);
+    assert.equal(notice.paragraphs.length, 3);
     assert.equal(notice.checkbox, 'I understand the pickup notice above.');
+  });
+
+  it('says all sales are final with no refunds because the products are perishable', () => {
+    const final = PICKUP_NOTICES[PICKUP_NOTICE_VERSION].paragraphs[2];
+    assert.match(final, /All sales are final/);
+    assert.match(final, /perishable nature of our products/);
+    assert.match(final, /no refunds/);
+  });
+
+  it('keeps the wording of the earlier version untouched, for the orders that agreed to it', () => {
+    const earlier = PICKUP_NOTICES['2026-11-19'];
+    assert.equal(earlier.paragraphs.length, 2);
+    assert.ok(!earlier.paragraphs.join(' ').includes('All sales are final'));
+    assert.notEqual(PICKUP_NOTICE_VERSION, '2026-11-19');
+    // The first two paragraphs are the same words in both versions: only the third was added.
+    assert.deepEqual(PICKUP_NOTICES[PICKUP_NOTICE_VERSION].paragraphs.slice(0, 2), earlier.paragraphs);
   });
 
   it('tells the customer the time is a request and that a missed pickup is forfeited after 24 hours', () => {
@@ -573,6 +691,8 @@ describe('Email formatting', () => {
 // ---------------------------------------------------------------------------
 
 describe('Receipt email', () => {
+  // An order placed while the Gobble Bucket was on the menu. It is retired now, but a saved
+  // order carries its own name, detail and price, so its emails must keep reading correctly.
   const gobbleOrder = savedOrder({
     items: [
       {
@@ -654,6 +774,49 @@ describe('Order status emails', () => {
     assert.ok(shipped.text.includes('Your order has shipped!'));
     assert.ok(shipped.text.includes('Shipping to:'));
     assert.equal(shipped.subject, 'Your Cozy Dough Cookies order update');
+  });
+
+  const SHIPPED_TO = { method: 'shipping', shippingAddress: { line1: '1 Main St', city: 'Omaha', state: 'NE', zip: '68102' } };
+  const TRACKING = '9400111899560000123456';
+  const shippingEmail = (extra) =>
+    buildStatusChangeEmail({ contact: CONTACT, method: 'shipping', status: 'ready', order: savedOrder({ fulfillment: SHIPPED_TO }), ...extra });
+
+  it('puts the tracking number and a link to USPS in the shipped email', () => {
+    const email = shippingEmail({ trackingNumber: TRACKING });
+    assert.ok(email.text.includes('Your order has shipped!'));
+    assert.ok(email.text.includes(`Tracking number: ${TRACKING}`));
+    assert.ok(email.text.includes(`https://tools.usps.com/go/TrackConfirmAction?tLabels=${TRACKING}`));
+    assert.ok(email.html.includes(`<strong>${TRACKING}</strong>`));
+    assert.ok(email.html.includes(`<a href="https://tools.usps.com/go/TrackConfirmAction?tLabels=${TRACKING}">`));
+  });
+
+  it('says the number was updated, not that the order shipped again, when staff correct it', () => {
+    const email = shippingEmail({ trackingNumber: TRACKING, trackingUpdated: true });
+    assert.ok(email.text.includes('The tracking number for your order has been updated.'));
+    assert.ok(!email.text.includes('Your order has shipped!'));
+    assert.ok(email.text.includes(TRACKING));
+  });
+
+  it('leaves tracking out of every other email', () => {
+    const emails = [
+      buildStatusChangeEmail({ contact: CONTACT, method: 'pickup', status: 'ready', order: savedOrder(), trackingNumber: TRACKING }),
+      shippingEmail({ status: 'completed', trackingNumber: TRACKING }),
+      shippingEmail({ status: 'canceled', trackingNumber: TRACKING }),
+      shippingEmail({}),
+    ];
+    for (const email of emails) {
+      assert.ok(!email.text.includes('Tracking number'), email.text);
+      assert.ok(!email.html.includes('usps.com'));
+    }
+  });
+
+  it('accepts a tracking number the way a label prints it, and refuses what is not one', () => {
+    assert.equal(normalizeTrackingNumber('9400 1118 9956 0000 1234 56'), TRACKING);
+    assert.equal(normalizeTrackingNumber(' 9400-1118-9956-0000-1234-56 '), TRACKING);
+    assert.equal(normalizeTrackingNumber('ea123456789us'), 'EA123456789US');
+    for (const bad of [undefined, null, 12345678901, '', '   ', 'abc', '1234567', 'thank you for ordering', `9400${'1'.repeat(40)}`, '9400<b>111899560000', 'http://9400111899560000']) {
+      assert.equal(normalizeTrackingNumber(bad), null, String(bad));
+    }
   });
 
   it('tells a customer about their refund and any reward points returned when an order is canceled', () => {
@@ -838,6 +1001,155 @@ describe('Input formats', () => {
     for (const bad of ['10:10', '24:00', '9:00', '10:5', '10:60', '']) assert.doesNotMatch(bad, PICKUP_TIME_RE);
     assert.equal(PICKUP_OPEN_MINUTES, 10 * 60);
     assert.equal(PICKUP_CLOSE_MINUTES, 19 * 60);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Christmas sale pricing (SALE in models/Cookie.js)
+// ---------------------------------------------------------------------------
+
+describe('Christmas sale', () => {
+  it('sells every sale item at the Christmas sale price, keeping its regular price alongside', () => {
+    // [type, a flavor of it, size, regular price, sale price]: the owner's list, item by item.
+    const table = [
+      ['standard', 'Monster', 'single', 2.5, 2.0],
+      ['premium', 'Oatmeal Cream Pie', 'single', 7.0, 6.0],
+      ['standard', 'Monster', 'half_dozen', 12.0, 10.0],
+      ['premium', 'Oatmeal Cream Pie', 'half_dozen', 42.0, 36.0],
+      ['standard', 'Monster', 'full_dozen', 24.0, 19.0],
+      ['premium', 'Oatmeal Cream Pie', 'full_dozen', 84.0, 72.0],
+      ['bucket', 'Monster', 'bucket', 55.0, 45.0],
+      ['cozy_rolls', 'Cozy Rolls', 'cozy_rolls', 32.0, 25.0],
+      ['gluten_free_standard', 'Monster', 'batch', 80.0, 70.0],
+      ['sugar_free_standard', 'Butter', 'batch', 80.0, 70.0],
+      ['gluten_free_special', 'Brownie', 'batch', 95.0, 80.0],
+      ['sugar_free_special', 'Brownie', 'batch', 95.0, 80.0],
+      ['gluten_free_bucket', 'Monster', 'bucket', 65.0, 55.0],
+      ['sugar_free_bucket', 'Monster', 'bucket', 65.0, 55.0],
+    ];
+    withSale(() => {
+      for (const [type, flavor, size, regular, sale] of table) {
+        const product = cookie(type, flavor, size);
+        assert.equal(product.price, sale, `${type} ${size} sale price`);
+        assert.equal(product.regularPrice, regular, `${type} ${size} regular price`);
+        assert.equal(product.onSale, true, `${type} ${size} is on sale`);
+      }
+    });
+  });
+
+  it('keeps the Special tier off the sale: $3, $18 and $36 with nothing to strike through', () => {
+    withSale(() => {
+      for (const flavor of Cookie.TYPES.special.flavors) {
+        for (const [size, price] of [['single', 3], ['half_dozen', 18], ['full_dozen', 36]]) {
+          const json = cookie('special', flavor, size).toJSON();
+          assert.deepEqual(
+            [json.price, json.onSale, json.regularPrice, json.saleLabel],
+            [price, false, null, null],
+            `${flavor} ${size}`
+          );
+        }
+      }
+    });
+  });
+
+  it('leaves anything not on the sale list (such as a new seasonal item) at its regular price', () => {
+    withSale(() => {
+      const item = seasonalItem();
+      assert.equal(item.price, 40);
+      assert.equal(item.onSale, false);
+      assert.equal(item.toJSON().regularPrice, null);
+      assert.equal(item.toJSON().saleLabel, null);
+    });
+  });
+
+  it('is a real discount on a real product for every item on the sale list', () => {
+    for (const [type, sizes] of Object.entries(SALE.prices)) {
+      assert.ok(Cookie.TYPES[type], `sale lists a type the menu does not have: ${type}`);
+      for (const [size, salePrice] of Object.entries(sizes)) {
+        assert.ok(Cookie.TYPES[type].sizes.includes(size), `${type} has no size ${size}`);
+        assert.ok(salePrice < Cookie.TYPES[type].prices[size], `${type} ${size}: ${salePrice} is not below the regular price`);
+        assert.ok(salePrice > 0);
+      }
+    }
+  });
+
+  it('tells the menu what to show: the sale price, the regular price to strike through, and the marker wording', () => {
+    withSale(() => {
+      const json = JSON.parse(JSON.stringify(cookie('standard', 'Monster', 'single')));
+      assert.equal(json.price, 2);
+      assert.equal(json.regularPrice, 2.5);
+      assert.equal(json.onSale, true);
+      assert.equal(json.saleLabel, 'Christmas Sale');
+    });
+  });
+
+  it('brings every regular price back when the sale is switched off', () => {
+    const product = cookie('standard', 'Monster', 'half_dozen');
+    withSale(() => assert.equal(product.price, 10));
+    // Same product object, sale now off: the price follows the switch at once.
+    assert.equal(product.price, 12);
+    assert.equal(product.onSale, false);
+    const json = product.toJSON();
+    assert.equal(json.price, 12);
+    assert.equal(json.regularPrice, null);
+    assert.equal(json.onSale, false);
+    assert.equal(json.saleLabel, null);
+  });
+
+  it('keeps reward point costs on the regular prices, so the sale never changes what a reward costs', () => {
+    withSale(() => {
+      assert.equal(getReward('standard-dozen').points, 24 * 25);
+      assert.equal(getReward('special-dozen').points, 36 * 25);
+      assert.equal(getReward('premium-single').points, 7 * 25); // the regular $7, not the $6 sale price
+      assert.equal(getReward('standard-single').points, 50);
+      assert.equal(getReward('special-single').points, 75);
+    });
+  });
+
+  it('sets the minimum order to the standard half dozen price: $10.00 during the sale, $12.00 otherwise', () => {
+    const cartOf = (...orders) => {
+      const cart = new Cart();
+      for (const order of orders) cart.addOrder(order);
+      return cart;
+    };
+    withSale(() => {
+      assert.equal(minimumOrderSubtotal(), 10);
+      // A standard half dozen can be bought on its own: it is exactly the minimum.
+      assert.equal(minimumOrderError(cartOf(orderOf([cookie('standard', 'Monster', 'half_dozen'), 1]))), null);
+      assert.equal(minimumOrderError(cartOf(orderOf([cookie('standard', 'Monster', 'single'), 5]))), null); // $10, exactly
+      const tooSmall = minimumOrderError(cartOf(orderOf([cookie('standard', 'Monster', 'single'), 4]))); // $8
+      assert.equal(tooSmall, 'Each order must total at least $10.00, unless it redeems a reward.');
+      // Reward orders are still exempt, however little they cost.
+      assert.equal(minimumOrderError(cartOf(orderOf([rewardItem(), 1]))), null);
+    });
+    // The sale is over: back to the regular half dozen price.
+    assert.equal(minimumOrderSubtotal(), 12);
+    assert.equal(minimumOrderError(cartOf(orderOf([cookie('standard', 'Monster', 'half_dozen'), 1]))), null); // $12, exactly
+    assert.equal(
+      minimumOrderError(cartOf(orderOf([cookie('standard', 'Monster', 'single'), 4]))),
+      'Each order must total at least $12.00, unless it redeems a reward.'
+    );
+  });
+
+  it("gives the website the same minimum as the server, worked out from the menu it is sent", () => {
+    const menu = () => Object.entries(Cookie.TYPES).flatMap(([type, info]) => info.flavors.flatMap((flavor) => info.sizes.map((size) => cookie(type, flavor, size).toJSON())));
+    withSale(() => {
+      assert.equal(websiteMinimum(menu()), minimumOrderSubtotal());
+      assert.equal(websiteMinimum(menu()), 10);
+    });
+    assert.equal(websiteMinimum(menu()), minimumOrderSubtotal());
+    assert.equal(websiteMinimum(menu()), 12);
+    // Before the menu has loaded there is nothing to read it from, so the regular $12 stands in.
+    assert.equal(websiteMinimum([]), 12);
+    assert.equal(websiteMinimum(undefined), 12);
+  });
+
+  it('totals an order, and saves its lines, at the prices actually paid', () => {
+    withSale(() => {
+      const order = orderOf([cookie('standard', 'Monster', 'half_dozen'), 2]);
+      assert.equal(order.total, 20);
+      assert.equal(order.toJSON().items[0].price, 10);
+    });
   });
 });
 
