@@ -201,13 +201,16 @@ const TYPES = {
 //     and Cookie.onSale are sent to the website for that).
 //   - A saved order keeps the price that was actually paid, so the sale ending later never
 //     changes an old order, receipt or the Sales page.
-//   - Reward point costs still come from the REGULAR prices (rewards/catalog.js reads TYPES
-//     directly), so the sale does not change what a reward costs.
+//   - Reward point costs follow the selling price too (25 points per $1, rewards/catalog.js),
+//     so a reward for an item on sale costs fewer points.
 //   - The minimum order is the price of a standard half dozen (see minimumOrderSubtotal in
 //     checkout/rules.js), so it is $10.00 during the sale and $12.00 again once it ends. The
 //     1-point-per-dollar earnings work on what is paid, so they follow the sale prices too.
 //   - Anything not listed here is not on sale: the Special tier (deliberately, since
 //     2026-11-29), the Jolly Bucket, and any new item until a price is added.
+//
+// THE OWNER HAS DECIDED (2026-12-14) that these become the regular prices after the season:
+// follow "TO MAKE THE SALE PRICES PERMANENT" below, not "TO END THE SALE".
 //
 // TO END THE SALE: set `active` to false (or remove entries) and redeploy the backend. To
 // start a different sale later, change `label` and `prices`. Each sale price must be lower
@@ -219,12 +222,8 @@ const TYPES = {
 // TO MAKE THE SALE PRICES PERMANENT instead: copy these prices into `prices` in TYPES above
 // (they become the regular prices), then set `active` to false. The strike-throughs and "Sale"
 // markers disappear, and the minimum order (the standard half dozen's price) stays $10.00.
-// One thing changes with them: reward point costs are worked out from the regular prices (25
-// points per dollar, rewards/catalog.js), so rewards for items on sale get cheaper, e.g. a
-// standard dozen 600 -> 475 points and a premium dozen 2100 -> 1800 (the standard single
-// stays pinned at 50). Decide whether that is wanted BEFORE doing it, and pin the costs in
-// rewards/catalog.js if it is not. The tests' regular-price expectations will need the new
-// numbers too.
+// Reward point costs stay as they are during the sale. The tests' regular-price expectations
+// will need the new numbers too.
 const STANDARD_SALE_PRICES = { single: 2.0, half_dozen: 10.0, full_dozen: 19.0 };
 
 export const SALE = {
@@ -340,9 +339,8 @@ export class Cookie {
     // card tells the two apart: "Temperature Controlled: Pickup Required" versus
     // plain "Pickup Only".
     this.is_pickup_only = this.is_temperature_controlled || typeInfo.pickupOnly === true;
-    // Staff-toggled via POST /api/products/:id/set-sold-out in index.js —
-    // lives only on this in-memory catalog entry, so it resets to false
-    // whenever the backend restarts.
+    // Staff-toggled via POST /api/products/:id/set-sold-out in index.js, which
+    // also saves it (menu/soldOut.js) so it is still set after a restart.
     this.is_sold_out = false;
 
     this.is_single = false;
@@ -386,8 +384,7 @@ export class Cookie {
   }
 
   // What this item costs on the regular menu: depends on both the type and which size
-  // flag is set, per the per-type/per-size price table above. Rewards are priced from
-  // this too (see rewards/catalog.js), whether or not a sale is on.
+  // flag is set, per the per-type/per-size price table above.
   get regularPrice() {
     const prices = TYPES[this.type].prices;
     if (this.is_single) return prices.single;

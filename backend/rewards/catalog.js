@@ -1,15 +1,14 @@
 import { Cookie } from '../models/Cookie.js';
 import { POINTS_PER_DOLLAR, UNITS_PER_SIZE, MIN_COOKIES_PER_FLAVOR } from '../constants.js';
 
-// 25 points per $1 of redemption value (POINTS_PER_DOLLAR — a 4% return rate,
-// since purchases earn 1 point per $1) — every reward's cost is derived from
-// the real menu price rather than hand-typed, so it can never drift out of
-// sync with Cookie.TYPES if prices ever change. The one exception, per the
-// owner: the standard and special singles are pinned to 50 and 75 points
-// (pointsOverride below), so those two cheapest rewards keep a fixed,
-// round cost even if their menu price changes.
-function reward(key, type, size, qty, sizeLabel, label, pointsOverride) {
-  const price = Cookie.TYPES[type].prices[size];
+// Every reward costs 25 points per $1 of what its items sell for (POINTS_PER_DOLLAR):
+// 100 points gets $4 of cookies, a 4% return, since purchases earn 1 point per $1.
+// The owner's rule, for every reward with no exceptions. Costs are worked out from the
+// menu's current selling price (the sale price while a sale is on), never typed in, so
+// they can't drift from it.
+function reward(key, type, size, qty, sizeLabel, label) {
+  // Any flavor will do: prices are set per type and size.
+  const item = new Cookie(type, Cookie.TYPES[type].flavors[0], size);
   // The reward's cookies are split into portions of (at most) six, and the
   // customer assigns a flavor to each portion. A flavor may take several
   // portions but can never take less than one, so every flavor in the reward
@@ -28,7 +27,10 @@ function reward(key, type, size, qty, sizeLabel, label, pointsOverride) {
     cookies,
     slotCookies,
     flavorSlots: cookies / slotCookies,
-    points: pointsOverride ?? Math.round(price * qty * POINTS_PER_DOLLAR),
+    // Read when used rather than fixed at startup, so it follows the sale switch as the price does.
+    get points() {
+      return Math.round(item.price * qty * POINTS_PER_DOLLAR);
+    },
     // Rough, type-level badge shown on the Rewards page before a flavor is
     // even picked. The real per-flavor answer is computed at redemption time
     // (see backend/index.js's redemption fold-in, RewardFlavorModal.jsx).
@@ -37,8 +39,8 @@ function reward(key, type, size, qty, sizeLabel, label, pointsOverride) {
 }
 
 export const REWARDS_CATALOG = [
-  reward('standard-single', 'standard', 'single', 1, 'Single', 'Standard Single', 50),
-  reward('special-single', 'special', 'single', 1, 'Single', 'Special Single', 75),
+  reward('standard-single', 'standard', 'single', 1, 'Single', 'Standard Single'),
+  reward('special-single', 'special', 'single', 1, 'Single', 'Special Single'),
   reward('premium-single', 'premium', 'single', 1, 'Single', 'Premium Single'),
   reward('standard-half-dozen', 'standard', 'half_dozen', 1, 'Half Dozen', 'Standard Half Dozen'),
   reward('special-half-dozen', 'special', 'half_dozen', 1, 'Half Dozen', 'Special Half Dozen'),

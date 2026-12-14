@@ -26,6 +26,10 @@ services:
       # One reverse proxy (Caddy) in front: makes req.ip the visitor's address
       # so the per-IP rate limits work per visitor, not per proxy.
       TRUST_PROXY_HOPS: "1"
+    volumes:
+      # Which items staff marked sold out (backend/menu/soldOut.js). Kept on the
+      # machine's disk so a restart or redeploy doesn't put them back in stock.
+      - ./data:/app/data
     expose:
       - "4000"
     logging:

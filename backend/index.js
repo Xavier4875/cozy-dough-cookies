@@ -71,6 +71,7 @@ import { summarizePaymentMethod } from './stripe/paymentMethod.js';
 import { refundOrderPayment, refundWholePayment, orderRefundCents } from './stripe/refunds.js';
 import { handleStripeEvent } from './stripe/webhookEvents.js';
 import { notifyStaff } from './email/staffAlert.js';
+import { loadSoldOutIds, saveSoldOutIds } from './menu/soldOut.js';
 import {
   EMAIL_RE,
   PICKUP_DATE_RE,
@@ -259,6 +260,11 @@ for (const [type, info] of Object.entries(Cookie.TYPES)) {
   }
 }
 
+// Put back the switches staff had set before the last restart. A saved id for a product that
+// has since left the menu matches nothing, and is dropped at the next change.
+const soldOutAtStart = new Set(loadSoldOutIds());
+for (const product of PRODUCTS) product.is_sold_out = soldOutAtStart.has(product.id);
+
 // Liveness check — returns 200 whenever the process is up and serving requests.
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', message: 'Cozy Dough Cookies API is running' });
@@ -270,9 +276,8 @@ app.get('/api/products', (req, res) => {
 
 // Staff-only menu control: marks an item in or out of stock. Mutates the
 // same in-memory PRODUCTS entry /api/products serves, so it's visible to
-// every customer on their next fetch. The flag lives only in that in-memory
-// entry (see the PRODUCTS comment above), so it doesn't persist across a
-// backend restart — everything comes back in stock.
+// every customer on their next fetch, and saves the list of sold-out items so
+// it is still set after a restart (see menu/soldOut.js).
 app.post(
   '/api/products/:id/set-sold-out',
   requireAuth,
@@ -287,6 +292,18 @@ app.post(
       return res.status(400).json({ error: 'is_sold_out must be true or false.' });
     }
     cookie.is_sold_out = req.body.is_sold_out;
+    try {
+      saveSoldOutIds(PRODUCTS.filter((p) => p.is_sold_out).map((p) => p.id));
+    } catch (err) {
+      // The switch still takes effect: stopping orders matters more than remembering it.
+      notifyStaff({
+        subject: "A sold-out change couldn't be saved",
+        lines: [
+          `${cookie.flavor} (${cookie.sizeLabel}) was marked ${cookie.is_sold_out ? 'sold out' : 'back in stock'}, but that could not be saved, so a server restart would undo it.`,
+          `Reason: ${err.message}`,
+        ],
+      });
+    }
     res.json({ id: cookie.id, is_sold_out: cookie.is_sold_out });
   }
 );

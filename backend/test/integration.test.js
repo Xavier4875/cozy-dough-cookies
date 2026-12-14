@@ -20,7 +20,8 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
@@ -198,6 +199,8 @@ async function startEverything() {
     GOOGLE_ADDRESS_VALIDATION_API_KEY: '',
     GOOGLE_ADDRESS_VALIDATION_URL: 'http://127.0.0.1:9',
     IP_RATE_LIMIT_MAX_CALLS: '20',
+    // Sold-out switches are saved to a throwaway folder, never the project's own data/.
+    SOLD_OUT_FILE: path.join(mkdtempSync(path.join(tmpdir(), 'cozy-sold-out-')), 'sold-out.json'),
     CUSTOMERS_TABLE_NAME: 'TestCustomers',
     ORDERS_TABLE_NAME: 'TestOrders',
     EXTERNAL_SALES_TABLE_NAME: 'TestExternalSales',
@@ -512,6 +515,30 @@ describe('Server end to end', { skip: skipReason }, () => {
       }
       const back = await intent([{ id: G.id, qty: 1 }]);
       assert.equal(back.status, 200, detail(back));
+    });
+
+    it('stays out of stock after the server restarts', async () => {
+      // A real product: the restarted server doesn't have this file's stand-in item.
+      const item = prods.find((p) => p.type === 'cozy_rolls');
+      const toggle = (soldOut) => api('POST', `/api/products/${encodeURIComponent(item.id)}/set-sold-out`, { is_sold_out: soldOut }, staffTok);
+      let restarted;
+      try {
+        const r = await toggle(true);
+        assert.equal(r.status, 200, detail(r));
+        // A second server started now is what a restart looks like: a new process reading what was saved.
+        const port = await freePort();
+        restarted = spawn(process.execPath, ['index.js'], {
+          cwd: fileURLToPath(new URL('..', import.meta.url)),
+          env: { ...process.env, PORT: String(port) },
+          stdio: 'ignore',
+        });
+        let menu;
+        await waitFor(async () => (menu = await (await fetch(`http://127.0.0.1:${port}/api/products`)).json()), 'the restarted server', 15000);
+        assert.deepEqual(menu.filter((p) => p.is_sold_out).map((p) => p.id), [item.id]);
+      } finally {
+        restarted?.kill();
+        await toggle(false);
+      }
     });
 
     it('shows up in Sales as an item sold, and is not counted as cookies', async () => {
@@ -1078,7 +1105,7 @@ describe('Server end to end', { skip: skipReason }, () => {
       await seed('c1', 350);
       await seed('c2', 300);
       await seed('c3', 0);
-      await seed('c4', 100);
+      await seed('c4', 126); // exactly two standard singles
       await seed('c5', 600);
       c1 = user('c1');
       c2 = user('c2');
@@ -1130,14 +1157,14 @@ describe('Server end to end', { skip: skipReason }, () => {
     it('checks the points balance before anything is charged', async () => {
       let r = await intent('c3', c3, cart([{ id: single.id, qty: 1 }], [reward('standard-single')]));
       assert.equal(r.status, 400, detail(r));
-      assert.match(r.body.error, /You need 50 points/);
+      assert.match(r.body.error, /You need 63 points/);
       assert.match(r.body.error, /have 0/);
 
       const createsBefore = creates();
       const callsBefore = stripeState.calls.length;
       r = await checkout('c3', c3, cart([{ id: single.id, qty: 1 }], [reward('standard-single')]), { paymentIntentId: 'pi_made_up' });
       assert.equal(r.status, 400, detail(r));
-      assert.match(r.body.error, /You need 50 points/);
+      assert.match(r.body.error, /You need 63 points/);
       assert.ok(!stripeState.calls.slice(callsBefore).includes('retrieve'), 'Stripe is never consulted');
       assert.equal(creates(), createsBefore, 'no payment was created');
       assert.equal((await allOrders()).filter((o) => o.customerId === 'c3').length, 0, 'and no order exists');
@@ -1145,7 +1172,7 @@ describe('Server end to end', { skip: skipReason }, () => {
       r = await intent('c4', c4, cart([], [reward('standard-half-dozen')]));
       assert.equal(r.status, 400, detail(r));
       assert.match(r.body.error, /You need 300 points/);
-      assert.match(r.body.error, /have 100/);
+      assert.match(r.body.error, /have 126/);
       r = await api('POST', '/api/checkout/create-payment-intent', { ...cart([], [reward('standard-single')]), contact: contactFor('g'), fulfillment: pickupAck() });
       assert.equal(r.status, 400, detail(r));
       assert.match(r.body.error, /Sign in/, 'a guest cannot redeem at all');
@@ -1237,7 +1264,7 @@ describe('Server end to end', { skip: skipReason }, () => {
       const callsBefore = stripeState.calls.length;
       r = await checkout('c5', c5, cart([], [reward('standard-single')]), { checkoutKey: key(), paymentIntentId: 'pi_whatever' });
       assert.equal(r.status, 200, 'a stray paymentIntentId on a $0 checkout is ignored');
-      assert.equal(await balance('c5'), 550);
+      assert.equal(await balance('c5'), 537);
       assert.equal(stripeState.calls.length, callsBefore, 'it is placed, not charged');
 
       r = await api('POST', '/api/checkout', { ...cart([], [reward('standard-single')]), contact: contactFor('g'), fulfillment: pickupAck(), checkoutKey: key() });
@@ -1251,8 +1278,8 @@ describe('Server end to end', { skip: skipReason }, () => {
     it('places several reward orders from one checkout together, each with its own points', async () => {
       const r = await checkout('c4', c4, { orders: [{ items: [], redemptions: [reward('standard-single')] }, { items: [], redemptions: [reward('standard-single')] }] }, { checkoutKey: key() });
       assert.ok(r.status === 200 && r.body.orders.length === 2, detail(r));
-      assert.ok(r.body.orders.every((o) => o.pointsSpent === 50));
-      assert.equal(await balance('c4'), 0, '100 - 50 - 50');
+      assert.ok(r.body.orders.every((o) => o.pointsSpent === 63));
+      assert.equal(await balance('c4'), 0, '126 - 63 - 63');
       assert.equal(new Set(r.body.orders.map((o) => o.orderId)).size, 2);
     });
 
@@ -1369,7 +1396,7 @@ describe('Server end to end', { skip: skipReason }, () => {
         assert.deepEqual([entry.cookies, entry.slotCookies, entry.flavorSlots], [cookies, slotCookies, slots], rewardKey);
       }
       assert.equal(catalog.length, Object.keys(want).length, 'every reward in the catalog is covered');
-      const costs = { 'standard-dozen': 600, 'standard-2dozen': 1200, 'standard-3dozen': 1800, 'standard-4dozen': 2400, 'standard-single': 50, 'special-single': 75, 'special-dozen': 900 };
+      const costs = { 'standard-dozen': 600, 'standard-2dozen': 1200, 'standard-3dozen': 1800, 'standard-4dozen': 2400, 'standard-single': 63, 'special-single': 75, 'special-dozen': 900 };
       for (const [rewardKey, points] of Object.entries(costs)) {
         assert.equal(catalog.find((c) => c.key === rewardKey).points, points, rewardKey);
       }
@@ -2063,12 +2090,12 @@ describe('Server end to end', { skip: skipReason }, () => {
       assert.equal(websiteMinimum(menu), 10);
     });
 
-    it('leaves reward costs on the regular prices', async () => {
+    it('lowers reward costs with the sale, at 25 points per dollar', async () => {
       const catalog = (await api('GET', '/api/rewards/catalog')).body;
       const points = (key) => catalog.find((c) => c.key === key).points;
-      assert.equal(points('standard-dozen'), 600);
+      assert.equal(points('standard-dozen'), 475);
       assert.equal(points('special-dozen'), 900);
-      assert.equal(points('premium-single'), 175);
+      assert.equal(points('premium-single'), 150);
       assert.equal(points('standard-single'), 50);
       assert.equal(points('special-single'), 75);
     });

@@ -11,6 +11,10 @@
 
 import { describe, it, mock, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { loadSoldOutIds, saveSoldOutIds } from '../menu/soldOut.js';
 
 import { Cookie, SALE, isDietaryRestrictedType, dietaryMarker } from '../models/Cookie.js';
 import { Order } from '../models/Order.js';
@@ -499,6 +503,30 @@ describe('Checkout rules', () => {
 // Rewards catalog and points (rewards/catalog.js, rewards/points.js)
 // ---------------------------------------------------------------------------
 
+describe('Saved sold-out switches', () => {
+  const folder = mkdtempSync(path.join(tmpdir(), 'cozy-sold-out-'));
+  const useFile = (name) => (process.env.SOLD_OUT_FILE = path.join(folder, name, 'sold-out.json'));
+  afterEach(() => delete process.env.SOLD_OUT_FILE);
+
+  it('is empty before anything is saved, and reads back what was saved last', () => {
+    useFile('fresh');
+    assert.deepEqual(loadSoldOutIds(), []);
+    saveSoldOutIds(['a', 'b']);
+    saveSoldOutIds(['b']);
+    assert.deepEqual(loadSoldOutIds(), ['b']);
+  });
+
+  it('starts empty, rather than stopping the shop, when the file is damaged', (t) => {
+    t.mock.method(console, 'error', () => {});
+    const file = useFile('damaged');
+    saveSoldOutIds([]);
+    for (const damaged of ['["a"', '{"a":1}']) {
+      writeFileSync(file, damaged);
+      assert.deepEqual(loadSoldOutIds(), []);
+    }
+  });
+});
+
 describe('Rewards catalog', () => {
   const find = (key) => REWARDS_CATALOG.find((r) => r.key === key);
 
@@ -522,12 +550,12 @@ describe('Rewards catalog', () => {
     }
   });
 
-  it('costs 25 points per menu dollar, except the two singles that are pinned to 50 and 75', () => {
-    assert.equal(find('standard-single').points, 50);
+  it('costs 25 points per dollar of what the items sell for, with no exceptions', () => {
+    for (const r of REWARDS_CATALOG) {
+      assert.equal(r.points, Math.round(Cookie.TYPES[r.type].prices[r.size] * r.qty * 25), r.key);
+    }
+    assert.equal(find('standard-single').points, 63); // the $2.50 regular price, rounded up from 62.5
     assert.equal(find('special-single').points, 75);
-    // Pinned: the standard single stays 50 even though 25 points per menu dollar would now give
-    // 62.5. (At $3 the special single's formula cost happens to equal its pinned 75.)
-    assert.notEqual(find('standard-single').points, Cookie.TYPES.standard.prices.single * 25);
     assert.equal(find('premium-single').points, 7 * 25);
     assert.equal(find('standard-dozen').points, 24 * 25);
     assert.equal(find('special-dozen').points, 36 * 25);
@@ -1273,14 +1301,19 @@ describe('Christmas sale', () => {
     assert.equal(json.saleLabel, null);
   });
 
-  it('keeps reward point costs on the regular prices, so the sale never changes what a reward costs', () => {
+  it('prices rewards from what the items sell for, so 100 points is always $4 of cookies', () => {
     withSale(() => {
-      assert.equal(getReward('standard-dozen').points, 24 * 25);
-      assert.equal(getReward('special-dozen').points, 36 * 25);
-      assert.equal(getReward('premium-single').points, 7 * 25); // the regular $7, not the $6 sale price
-      assert.equal(getReward('standard-single').points, 50);
-      assert.equal(getReward('special-single').points, 75);
+      const costs = {
+        'standard-single': 50, 'standard-half-dozen': 250, 'standard-dozen': 475, 'standard-4dozen': 1900,
+        'premium-single': 150, 'premium-half-dozen': 900, 'premium-dozen': 1800, 'premium-2dozen': 3600,
+        // The special cookies are not on sale.
+        'special-single': 75, 'special-half-dozen': 450, 'special-dozen': 900,
+      };
+      for (const [key, points] of Object.entries(costs)) assert.equal(getReward(key).points, points, key);
+      // What the browser is sent carries the current cost.
+      assert.equal(JSON.parse(JSON.stringify(getReward('standard-dozen'))).points, 475);
     });
+    assert.equal(getReward('standard-dozen').points, 600);
   });
 
   it('sets the minimum order to the standard half dozen price: $10.00 during the sale, $12.00 otherwise', () => {
