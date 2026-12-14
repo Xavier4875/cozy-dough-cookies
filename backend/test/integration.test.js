@@ -21,6 +21,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -192,10 +193,11 @@ async function startEverything() {
     SES_SENDER_EMAIL: 'orders@cozydoughcookies.com',
     SES_REPLY_TO_EMAIL: '',
     STAFF_NOTIFICATION_EMAIL: 'staff1@example.com,staff2@example.com',
-    // No address checking: the USPS keys are blanked and its address points nowhere.
-    USPS_CONSUMER_KEY: '',
-    USPS_CONSUMER_SECRET: '',
-    USPS_API_BASE_URL: 'http://127.0.0.1:9',
+    // No address checking (the group that tests it points it at a stand-in for its own duration), and
+    // a small per-IP limit on the address popup's checks, so a test can reach it.
+    GOOGLE_ADDRESS_VALIDATION_API_KEY: '',
+    GOOGLE_ADDRESS_VALIDATION_URL: 'http://127.0.0.1:9',
+    IP_RATE_LIMIT_MAX_CALLS: '20',
     CUSTOMERS_TABLE_NAME: 'TestCustomers',
     ORDERS_TABLE_NAME: 'TestOrders',
     EXTERNAL_SALES_TABLE_NAME: 'TestExternalSales',
@@ -693,6 +695,232 @@ describe('Server end to end', { skip: skipReason }, () => {
       assert.ok(r.status === 200 && r.body.status === 'ready', detail(r));
       assert.equal('trackingNumber' in r.body, false);
       assert.equal((await getOrderById('pickup-no-tracking')).trackingNumber, undefined);
+    });
+  });
+
+  // =========================================================================
+  describe('Marking a pickup order Picked Up', () => {
+    const EMAIL = 'pu1@example.com';
+    const PICKUP = { method: 'pickup', pickupDate: dayKey(5), pickupTime: '12:00' };
+    const order = (orderId, status, fulfillment = PICKUP) => ({
+      orderId,
+      status,
+      items: [{ id: 'standard:chocolate-chip:half_dozen', type: 'standard', flavor: 'Chocolate Chip', sizeLabel: 'Half Dozen', price: 12, qty: 1 }],
+      subtotal: 12,
+      total: 12,
+      contact: contactFor('pu1'),
+      email: EMAIL,
+      fulfillment,
+      createdAt: new Date().toISOString(),
+    });
+    const complete = (id, token = staffTok) => api('POST', `/api/orders/${id}/complete`, undefined, token);
+    const mail = () => toCustomer(EMAIL);
+    let customerTok;
+
+    before(async () => {
+      await seed('pu1', 0);
+      customerTok = user('pu1');
+      await putOrder(order('pu-placed', 'placed'));
+      await putOrder(order('pu-confirmed', 'confirmed'));
+      await putOrder(order('pu-ready', 'ready'));
+      await putOrder(order('pu-untouched', 'placed'));
+      await putOrder(order('pu-canceled', 'canceled'));
+      await putOrder(order('pu-ship', 'confirmed', SHIP));
+      await flushEmails();
+    });
+
+    for (const id of ['pu-placed', 'pu-confirmed', 'pu-ready']) {
+      it(`works from "${id.slice(3)}", emailing the customer and inventing no earlier times`, async () => {
+        sent.length = 0;
+        const r = await complete(id);
+        assert.ok(r.status === 200 && r.body.status === 'completed' && r.body.completedAt, detail(r));
+        const saved = await getOrderById(id);
+        assert.equal(saved.status, 'completed');
+        assert.equal(saved.completedAt, r.body.completedAt);
+        assert.equal(saved.confirmedAt, undefined);
+        assert.equal(saved.readyAt, undefined);
+        await flushEmails();
+        assert.equal(mail().length, 1);
+        assert.match(textOf(mail()[0]), /Your order has been picked up/);
+      });
+    }
+
+    it('still needs a shipping order to be marked shipped first', async () => {
+      sent.length = 0;
+      const r = await complete('pu-ship');
+      assert.equal(r.status, 400, detail(r));
+      assert.match(r.body.error, /marked ready/);
+      assert.equal((await getOrderById('pu-ship')).status, 'confirmed');
+      await flushEmails();
+      assert.equal(mail().length, 0);
+    });
+
+    it('refuses an order that is already finished, changing and sending nothing', async () => {
+      const before = await getOrderById('pu-placed');
+      sent.length = 0;
+      for (const id of ['pu-placed', 'pu-canceled']) {
+        const r = await complete(id);
+        assert.equal(r.status, 400, detail(r));
+        assert.match(r.body.error, /no longer be edited/);
+      }
+      assert.equal((await getOrderById('pu-placed')).completedAt, before.completedAt);
+      assert.equal((await getOrderById('pu-canceled')).status, 'canceled');
+      await flushEmails();
+      assert.equal(mail().length, 0);
+    });
+
+    it('is for staff only', async () => {
+      assert.equal((await complete('pu-untouched', null)).status, 401);
+      assert.equal((await complete('pu-untouched', customerTok)).status, 403);
+      assert.equal((await getOrderById('pu-untouched')).status, 'placed');
+    });
+  });
+
+  // =========================================================================
+  describe('Checking a shipping address at checkout (a stand-in answers for Google)', () => {
+    let google;
+    let token;
+    let half;
+    // What USPS would say about each street; anything else and "Google" is down.
+    const DPV = { '1 Good St': 'Y', '2 Missing St': 'N', '3 Tower St': 'D', '4 Basement St': 'S' };
+    const at = (line1) => ({ method: 'shipping', shippingAddress: { line1, line2: '', city: 'Omaha', state: 'NE', zip: '68102' } });
+    const cart = (fulfillment) => ({ orders: [{ items: [{ id: half.id, qty: 1 }], redemptions: [] }], contact: contactFor('ac1'), fulfillment });
+    const payAndPlace = async (fulfillment) => {
+      const paid = await api('POST', '/api/checkout/create-payment-intent', cart(fulfillment), token);
+      assert.equal(paid.status, 200, detail(paid));
+      return api('POST', '/api/checkout', { ...cart(fulfillment), paymentIntentId: paid.body.paymentIntentId }, token);
+    };
+    const saved = async (r) => (await getOrderById(r.body.orders[0].orderId)).fulfillment;
+    const ask = (line1) => api('POST', '/api/shipping/validate-address', { shippingAddress: at(line1).shippingAddress });
+
+    before(async () => {
+      await seed('ac1', 0);
+      token = user('ac1');
+      half = prods.find((p) => p.type === 'standard' && p.flavor === 'Chocolate Chip' && p.sizeLabel === 'Half Dozen');
+      google = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (chunk) => (body += chunk));
+        req.on('end', () => {
+          const street = JSON.parse(body).address.addressLines[0];
+          const dpvConfirmation = DPV[street];
+          res.writeHead(dpvConfirmation ? 200 : 500, { 'Content-Type': 'application/json' });
+          if (!dpvConfirmation) return res.end(JSON.stringify({ error: { message: 'stand-in outage' } }));
+          const postalAddress = { addressLines: [`${street} REWRITTEN`], locality: 'Omaha', administrativeArea: 'NE', postalCode: '68102-9999' };
+          res.end(JSON.stringify({ result: { verdict: {}, address: { postalAddress }, uspsData: { dpvConfirmation } } }));
+        });
+      });
+      await new Promise((resolve) => google.listen(0, '127.0.0.1', resolve));
+      process.env.GOOGLE_ADDRESS_VALIDATION_API_KEY = 'test-key';
+      process.env.GOOGLE_ADDRESS_VALIDATION_URL = `http://127.0.0.1:${google.address().port}/`;
+    });
+    after(() => {
+      process.env.GOOGLE_ADDRESS_VALIDATION_API_KEY = '';
+      delete process.env.GOOGLE_ADDRESS_VALIDATION_URL;
+      google.closeAllConnections();
+      google.close();
+    });
+
+    it('tells the address popup what to do with each kind of address', async () => {
+      let r = await ask('1 Good St');
+      assert.ok(r.status === 200 && r.body.verified === true && r.body.standardized.zip === '68102-9999', detail(r));
+      r = await ask('2 Missing St');
+      assert.ok(r.body.reason === 'rejected' && /double-check/.test(r.body.message), detail(r));
+      r = await ask('3 Tower St');
+      assert.ok(r.body.reason === 'rejected' && /apartment/.test(r.body.message), detail(r));
+    });
+
+    it("saves the address the customer confirmed, never Google's rewrite, marked verified", async () => {
+      const r = await payAndPlace(at('1 Good St'));
+      assert.equal(r.status, 200, detail(r));
+      const fulfillment = await saved(r);
+      assert.deepEqual(fulfillment.shippingAddress, at('1 Good St').shippingAddress);
+      assert.equal(fulfillment.addressVerified, true);
+    });
+
+    it('refunds and saves no order when the address does not exist', async () => {
+      const refundsBefore = stripeState.refunds.length;
+      const ordersBefore = (await allOrders()).length;
+      const r = await payAndPlace(at('2 Missing St'));
+      assert.equal(r.status, 400, detail(r));
+      assert.match(r.body.error, /couldn't verify that shipping address/);
+      assert.equal(stripeState.refunds.length, refundsBefore + 1);
+      assert.equal((await allOrders()).length, ordersBefore);
+    });
+
+    it('takes the order, marked for staff to check, when the unit is unknown or Google is down', async () => {
+      const refundsBefore = stripeState.refunds.length;
+      for (const street of ['4 Basement St', '5 Outage St']) {
+        const r = await payAndPlace(at(street));
+        assert.equal(r.status, 200, detail(r));
+        assert.equal((await saved(r)).addressVerified, false, street);
+      }
+      assert.equal(stripeState.refunds.length, refundsBefore);
+      await flushEmails();
+    });
+
+    it('takes an order the customer insists on after three tries, marked as failed, and asks them to get in touch', async () => {
+      const insisting = (line1) => ({ ...at(line1), acceptUnverifiedAddress: true });
+      const refundsBefore = stripeState.refunds.length;
+      sent.length = 0;
+      let r = await payAndPlace(insisting('2 Missing St'));
+      assert.equal(r.status, 200, detail(r));
+      // Only the marks are saved, not the request's own flag.
+      assert.deepEqual(await saved(r), { ...at('2 Missing St'), addressVerified: false, addressCheckFailed: true });
+      assert.equal(stripeState.refunds.length, refundsBefore);
+      await flushEmails();
+      assert.ok(toCustomer('ac1@example.com').some((m) => /Please contact us before your order ships/.test(textOf(m))));
+      // An address that passes is marked normally, whatever the request says.
+      r = await payAndPlace(insisting('1 Good St'));
+      assert.deepEqual(await saved(r), { ...at('1 Good St'), addressVerified: true });
+    });
+
+    it("never blocks a shipping order once the day's checks are used up", async () => {
+      process.env.GOOGLE_ADDRESS_DAILY_LIMIT = '0';
+      try {
+        // Even an address that would be turned back goes through: nobody can tell yet.
+        const popup = await ask('2 Missing St');
+        assert.deepEqual(popup.body, { verified: false, reason: 'rate_limited' }, detail(popup));
+        const refundsBefore = stripeState.refunds.length;
+        const r = await payAndPlace(at('2 Missing St'));
+        assert.equal(r.status, 200, detail(r));
+        assert.equal((await saved(r)).addressVerified, false);
+        assert.equal(stripeState.refunds.length, refundsBefore);
+      } finally {
+        delete process.env.GOOGLE_ADDRESS_DAILY_LIMIT;
+      }
+    });
+
+    it('says an order failed the check when the later re-check turns its address back, and clears one that passes', async () => {
+      const { runPendingRetries } = await import('../shipping/retryQueue.js');
+      process.env.GOOGLE_ADDRESS_DAILY_LIMIT = '0';
+      let bad;
+      let good;
+      try {
+        bad = await payAndPlace(at('2 Missing St'));
+        good = await payAndPlace(at('1 Good St'));
+      } finally {
+        delete process.env.GOOGLE_ADDRESS_DAILY_LIMIT;
+      }
+      assert.equal((await saved(bad)).addressCheckFailed, undefined, 'not known yet');
+      await runPendingRetries();
+      assert.deepEqual(await saved(bad), { ...at('2 Missing St'), addressVerified: false, addressCheckFailed: true });
+      assert.deepEqual(await saved(good), { ...at('1 Good St'), addressVerified: true });
+      await flushEmails();
+    });
+
+    // Last in this group: it uses up this computer's address checks for the hour.
+    it('limits address checks from one computer, but never refuses the checkout that follows', async () => {
+      let r;
+      for (let i = 0; i < 25; i++) {
+        r = await ask('1 Good St');
+        if (r.status === 429) break;
+      }
+      assert.equal(r.status, 429, 'the popup is turned away');
+      // By checkout the card is charged, so the order must be saved.
+      r = await payAndPlace(at('1 Good St'));
+      assert.equal(r.status, 200, detail(r));
+      assert.equal((await saved(r)).addressVerified, true);
+      await flushEmails();
     });
   });
 
@@ -1891,6 +2119,109 @@ describe('Server end to end', { skip: skipReason }, () => {
       assert.equal(r.status, 400, detail(r));
       assert.match(r.body.error, /at least \$12\.00/);
       assert.equal(await amountFor(halfStd), 1200, 'a half dozen alone is $12.00 again, which meets the minimum');
+    });
+  });
+
+  // =========================================================================
+  describe('Sales for a single day', () => {
+    const keyOf = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const daysFromNow = (n) => {
+      const d = new Date();
+      d.setDate(d.getDate() + n);
+      return d;
+    };
+    const sales = async (query) => (await api('GET', `/api/sales?${query}`, undefined, staffTok)).body;
+    const addSale = (body, token = staffTok) => api('POST', '/api/sales/external', body, token);
+    let customerTok;
+
+    before(async () => {
+      await seed('salesCust', 0);
+      customerTok = user('salesCust');
+    });
+
+    it('adds a sale to an earlier day, and only to that day', async () => {
+      const past = daysFromNow(-40);
+      const pastKey = keyOf(past);
+      const dayBefore = keyOf(daysFromNow(-41));
+      const dayAfter = keyOf(daysFromNow(-39));
+      const month = `period=month&year=${past.getFullYear()}&month=${past.getMonth() + 1}`;
+      const year = `period=year&year=${past.getFullYear()}`;
+      const read = async () => ({
+        day: (await sales(`period=day&date=${pastKey}`)).totalRevenue,
+        before: (await sales(`period=day&date=${dayBefore}`)).totalRevenue,
+        after: (await sales(`period=day&date=${dayAfter}`)).totalRevenue,
+        today: (await sales('period=today')).totalRevenue,
+        month: (await sales(month)).totalRevenue,
+        year: (await sales(year)).totalRevenue,
+        total: (await sales('period=total')).totalRevenue,
+      });
+      const was = await read();
+
+      const r = await addSale({ amount: 12.5, date: pastKey });
+      assert.equal(r.status, 200, detail(r));
+      const stamped = new Date(r.body.createdAt);
+      assert.equal(keyOf(stamped), pastKey, 'stamped on the day it was added for');
+      assert.equal(stamped.getHours(), 12, 'at noon');
+      assert.ok(Math.abs(Date.now() - new Date(r.body.recordedAt).getTime()) < 60000, 'and it remembers when it was really entered');
+
+      const now = await read();
+      assert.equal(now.day, was.day + 12.5);
+      assert.equal(now.before, was.before);
+      assert.equal(now.after, was.after);
+      assert.equal(now.today, was.today);
+      assert.equal(now.month, was.month + 12.5);
+      assert.equal(now.year, was.year + 12.5);
+      assert.equal(now.total, was.total + 12.5);
+
+      const body = await sales(`period=day&date=${pastKey}`);
+      assert.equal(body.period, 'day');
+      assert.equal(body.date, pastKey);
+      assert.ok(body.externalRevenue >= 12.5);
+    });
+
+    it('stamps a sale for today right now, whether or not the day is named', async () => {
+      const was = (await sales('period=today')).totalRevenue;
+      const named = await addSale({ amount: 3, date: keyOf(new Date()) });
+      const unnamed = await addSale({ amount: 4 });
+      for (const r of [named, unnamed]) {
+        assert.equal(r.status, 200, detail(r));
+        assert.ok(Math.abs(Date.now() - new Date(r.body.createdAt).getTime()) < 60000, 'stamped with the time it was entered');
+        assert.equal(r.body.recordedAt, undefined);
+      }
+      assert.equal((await sales('period=today')).totalRevenue, was + 7);
+      assert.equal((await sales(`period=day&date=${keyOf(new Date())}`)).totalRevenue, was + 7, 'looking at today as a day agrees');
+    });
+
+    it('turns down a day that has not happened yet, or is not a real day, and records nothing', async () => {
+      const was = (await sales('period=total')).totalRevenue;
+      for (const date of [keyOf(daysFromNow(1)), keyOf(daysFromNow(400)), '2027-02-30', '2026-13-01', 'yesterday', '', null, 20261207, ['2026-12-07']]) {
+        const r = await addSale({ amount: 5, date });
+        assert.equal(r.status, 400, `${JSON.stringify(date)}: ${detail(r)}`);
+        assert.match(r.body.error, /date/);
+      }
+      const noAmount = await addSale({ amount: 0, date: keyOf(daysFromNow(-2)) });
+      assert.equal(noAmount.status, 400, 'an earlier day does not excuse a bad amount');
+      assert.equal((await sales('period=total')).totalRevenue, was);
+    });
+
+    it('needs a real day to show one', async () => {
+      for (const query of ['period=day', 'period=day&date=', 'period=day&date=2027-02-30', 'period=day&date=today']) {
+        const r = await api('GET', `/api/sales?${query}`, undefined, staffTok);
+        assert.equal(r.status, 400, `${query}: ${detail(r)}`);
+      }
+      const unknown = await api('GET', '/api/sales?period=fortnight', undefined, staffTok);
+      assert.equal(unknown.status, 400);
+      assert.match(unknown.body.error, /today, day, week/);
+      const future = await sales(`period=day&date=${keyOf(daysFromNow(30))}`);
+      assert.equal(future.totalRevenue, 0, 'a day that has not happened has no sales');
+    });
+
+    it('is for staff only', async () => {
+      const past = keyOf(daysFromNow(-3));
+      assert.equal((await addSale({ amount: 5, date: past }, customerTok)).status, 403);
+      assert.equal((await addSale({ amount: 5, date: past }, null)).status, 401, 'no token at all (null: undefined would mean the staff default)');
+      assert.equal((await api('GET', `/api/sales?period=day&date=${past}`, undefined, customerTok)).status, 403);
+      assert.equal((await api('GET', `/api/sales?period=day&date=${past}`)).status, 401);
     });
   });
 });

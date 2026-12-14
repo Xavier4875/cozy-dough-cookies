@@ -123,8 +123,8 @@ export async function updateOrderFulfillment(orderId, fulfillment) {
 // staff correct a status backward (e.g. ready -> placed should drop both
 // confirmedAt and readyAt, not leave a stale one behind for Recent Orders'
 // eventual timeline to show incorrectly). Shared by set-status (free
-// correction among placed/confirmed/ready) and complete (the sole
-// ready->completed transition).
+// correction among placed/confirmed/ready) and complete (the one-way move to
+// completed).
 export async function setOrderStatus(orderId, updates) {
   const names = {};
   const values = {};

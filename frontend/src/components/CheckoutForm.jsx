@@ -216,11 +216,13 @@ function CheckoutForm({ onSubmit, onCreatePaymentIntent, onCancel, submitting, e
     });
   }
 
-  function handleAddressConfirm(shippingAddress) {
+  // acceptUnverifiedAddress: the address failed the check three times and the
+  // customer is ordering anyway, so the server must take it rather than refund.
+  function handleAddressConfirm(shippingAddress, acceptUnverifiedAddress) {
     setIsAddressModalOpen(false);
     startPayment({
       contact: resolveContact(),
-      fulfillment: { method: 'shipping', shippingAddress },
+      fulfillment: { method: 'shipping', shippingAddress, ...(acceptUnverifiedAddress && { acceptUnverifiedAddress: true }) },
     });
   }
 

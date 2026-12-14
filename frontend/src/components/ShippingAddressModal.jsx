@@ -3,6 +3,10 @@ import RewardTag from './RewardTag.jsx';
 import { US_STATES, ZIP_RE, sizeLabelWithMarker, itemPriceText } from '../constants.js';
 import './ShippingAddressModal.css';
 
+// An address that fails the check is turned back twice; on the third try the order can go ahead,
+// with a warning to contact the shop (see also the checkout handler in backend/index.js).
+const MAX_ADDRESS_TRIES = 3;
+
 function formatAddress({ line1, line2, city, state, zip }) {
   return [line1, line2, `${city}, ${state} ${zip}`].filter(Boolean).join(', ');
 }
@@ -16,14 +20,16 @@ function ShippingAddressModal({ isOpen, orders = [], onCancel, onConfirm }) {
   const [zip, setZip] = useState('');
   const [formError, setFormError] = useState('');
   const [isValidating, setIsValidating] = useState(false);
-  // USPS's corrected version of what was typed, once confirmed deliverable —
-  // null until then, and also null when USPS couldn't be reached at all (the
+  // Google Maps's version of what was typed, once confirmed deliverable —
+  // null until then, and also null when the address couldn't be confirmed (the
   // non-blocking path), in which case the address is used exactly as typed.
   const [standardizedAddress, setStandardizedAddress] = useState(null);
-  // True when USPS didn't confirm the address (couldn't be reached, quota, not
-  // set up, or our own backend unreachable). Never blocks — the confirm step
-  // just tells the customer to double-check it themselves.
-  const [couldNotVerify, setCouldNotVerify] = useState(false);
+  // Set when the address wasn't confirmed (couldn't be checked, the unit number
+  // isn't recognized, checking is off, or our own backend unreachable). Never
+  // blocks — the confirm step just asks the customer to double-check it.
+  // '' | 'address' | 'unit' | 'failed' (turned back on the third try)
+  const [unconfirmed, setUnconfirmed] = useState('');
+  const [failedTries, setFailedTries] = useState(0);
   const [isStateListOpen, setIsStateListOpen] = useState(false);
   const stateFieldRef = useRef(null);
 
@@ -51,7 +57,8 @@ function ShippingAddressModal({ isOpen, orders = [], onCancel, onConfirm }) {
     setZip('');
     setFormError('');
     setStandardizedAddress(null);
-    setCouldNotVerify(false);
+    setUnconfirmed('');
+    setFailedTries(0);
     setIsStateListOpen(false);
   }
 
@@ -60,11 +67,11 @@ function ShippingAddressModal({ isOpen, orders = [], onCancel, onConfirm }) {
     onCancel();
   }
 
-  // Blocks progression to the confirm/place-order step until USPS actually
-  // confirms the address — the same real-time check checkout itself does,
-  // just moved earlier so a bad address is caught before contact info and
-  // order review, not after. Checkout still independently re-verifies with
-  // USPS when the order is placed; this is purely an earlier UX gate.
+  // Blocks progression to the confirm/place-order step when the address is
+  // positively wrong (until the third try) — the same real-time check checkout
+  // itself does, just moved earlier so a bad address is caught before contact info and order
+  // review, not after. Checkout still independently re-checks it when the
+  // order is placed; this is purely an earlier UX gate.
   async function handleAddressSubmit(e) {
     e.preventDefault();
     if (!line1.trim()) return setFormError('Street address is required.');
@@ -93,20 +100,26 @@ function ShippingAddressModal({ isOpen, orders = [], onCancel, onConfirm }) {
         return;
       }
       if (data.reason === 'rejected') {
-        setFormError("We couldn't verify that address with USPS. Please double-check it and try again.");
+        setFailedTries(failedTries + 1);
+        if (failedTries + 1 < MAX_ADDRESS_TRIES) {
+          setFormError(data.message || "We couldn't verify that address. Please double-check it and try again.");
+          return;
+        }
+        setStandardizedAddress(null);
+        setUnconfirmed('failed');
+        setStep('confirm');
         return;
       }
-      // verified === true → USPS confirmed it, use its standardized form.
-      // verified === false ('error'/'rate_limited') or null (dormant) → USPS
-      // couldn't be checked at all, so never block on that — proceed with
-      // the address exactly as typed, same non-blocking rule checkout uses.
+      // verified === true → confirmed, use the standardized form.
+      // Anything else couldn't be confirmed, so never block on it — proceed
+      // with the address exactly as typed, the same rule checkout uses.
       setStandardizedAddress(data.verified === true ? data.standardized : null);
-      setCouldNotVerify(data.verified !== true);
+      setUnconfirmed(data.verified === true ? '' : data.problem === 'unit' ? 'unit' : 'address');
       setStep('confirm');
     } catch {
       // Network failure reaching our own backend — same non-blocking rule.
       setStandardizedAddress(null);
-      setCouldNotVerify(true);
+      setUnconfirmed('address');
       setStep('confirm');
     } finally {
       setIsValidating(false);
@@ -217,15 +230,37 @@ function ShippingAddressModal({ isOpen, orders = [], onCancel, onConfirm }) {
             ))}
             <p className="cart-total">Total: ${grandTotal.toFixed(2)}</p>
             <p className="shipping-address-subtitle">Shipping to: {formatAddress(address)}</p>
-            {couldNotVerify && (
+            {standardizedAddress && (
+              // Google requires this credit wherever its version of an address is shown.
+              <p className="shipping-address-attribution">
+                Address checked with <span translate="no">Google Maps</span>
+              </p>
+            )}
+            {unconfirmed === 'failed' && (
+              <p className="shipping-address-unverified" role="alert">
+                <strong>We couldn&apos;t verify this address.</strong> You can still place your order, but please contact
+                us about it: message us on{' '}
+                <a href="https://facebook.com/cozydoughcookies" target="_blank" rel="noreferrer">
+                  Facebook
+                </a>{' '}
+                or see our{' '}
+                <a href="/policy" target="_blank" rel="noreferrer">
+                  Policies page
+                </a>{' '}
+                for other ways to reach us.
+              </p>
+            )}
+            {unconfirmed && unconfirmed !== 'failed' && (
               <p className="shipping-address-unverified" role="status">
-                We couldn&apos;t check this address with USPS right now, so we&apos;ll use it exactly as you typed it.
+                {unconfirmed === 'unit'
+                  ? "We couldn't confirm the apartment or unit number, so we'll use the address exactly as you typed it."
+                  : "We couldn't confirm this address, so we'll use it exactly as you typed it."}{' '}
                 Please make sure it&apos;s correct before placing your order.
               </p>
             )}
             <div className="shipping-address-actions">
               <button type="button" className="shipping-address-cancel-btn" onClick={() => setStep('address')}>Back</button>
-              <button type="button" className="checkout-btn" onClick={() => onConfirm(address)}>
+              <button type="button" className="checkout-btn" onClick={() => onConfirm(address, unconfirmed === 'failed')}>
                 Confirm &amp; Place Order
               </button>
             </div>

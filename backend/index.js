@@ -54,7 +54,8 @@ import { minimumOrderError, rewardsBalanceError } from './checkout/rules.js';
 import { placeFreeOrders } from './checkout/freeCheckout.js';
 import { orderSetFields, missingSetMemberIds } from './checkout/orderSet.js';
 import { PICKUP_NOTICE_VERSION } from './pickup/notice.js';
-import { validateAddress } from './shipping/usps.js';
+import { parseDay, endOfDay, startOfToday, middayOf } from './sales/day.js';
+import { validateAddress } from './shipping/addressCheck.js';
 import { normalizeTrackingNumber } from './shipping/tracking.js';
 import { enqueue as enqueueAddressRetry } from './shipping/retryQueue.js';
 import { enqueue as enqueueEarnRetry } from './rewards/earnRetryQueue.js';
@@ -104,10 +105,10 @@ function validateContact(contact) {
 }
 
 // Format-only checks — not validated against a real list of states/cities/
-// zips (that's what usps.js's real USPS lookup is for). Shared by
+// zips (that's what the real lookup in addressCheck.js is for). Shared by
 // validateFulfillment below and the /api/shipping/validate-address endpoint,
-// so both reject a malformed address the same way before ever spending a
-// real USPS API call on it.
+// so both reject a malformed address the same way before ever spending one of
+// the day's address checks on it.
 function validateShippingAddressFields(shippingAddress) {
   if (!shippingAddress || typeof shippingAddress !== 'object') {
     return 'A valid shipping address is required.';
@@ -298,11 +299,11 @@ app.get('/api/rewards/catalog', (req, res) => {
 
 // Lets the shipping address modal block progression on a bad address before
 // the customer ever reaches checkout, instead of only finding out after
-// filling out contact info too. Shares the same per-IP limiter as checkout's
-// shipping path — it spends the same real, rate-limited USPS quota, so an
-// abusive IP hitting this endpoint instead of checkout must be stopped the
-// same way. Checkout still independently re-verifies with USPS when the
-// order is actually placed (see the shipping block below) — this endpoint is
+// filling out contact info too. Each call is a billable address check, so one IP
+// only gets so many an hour. The limit belongs here and nowhere later: by
+// checkout the card has been charged, and a refusal would leave no order.
+// Checkout still independently re-checks the address when the order is
+// actually placed (see the shipping block below) — this endpoint is
 // purely a UX gate, never the source of truth, same as every other
 // client-facing check in this app (rewards balance, cart totals, etc.).
 app.post('/api/shipping/validate-address', async (req, res) => {
@@ -824,18 +825,6 @@ app.post('/api/stripe/webhook', async (req, res) => {
 // A cart can hold several orders at once (e.g. separate pickup batches), so
 // the request carries a list of orders, each with its own cookie/qty items.
 app.post('/api/checkout', optionalAuth, async (req, res) => {
-  // Spam protection for the shipping/USPS path specifically — checked first,
-  // before any other work, so an abusive IP is turned away as cheaply as
-  // possible. Unlike usps.js's global quota limiter (which stays
-  // non-blocking to protect capacity for everyone else), this one actually
-  // rejects the request: the point here is stopping a single bad actor, not
-  // preserving a shared resource.
-  if (req.body.fulfillment?.method === 'shipping' && !checkIpRateLimit(req.ip)) {
-    return res.status(429).json({
-      error: 'Too many shipping checkout attempts from this address. Please try again later.',
-    });
-  }
-
   const resolved = await resolveCheckoutRequest(req);
   if (resolved.error) {
     return res.status(resolved.status).json({ error: resolved.error });
@@ -924,37 +913,35 @@ app.post('/api/checkout', optionalAuth, async (req, res) => {
   await getStripeClient().paymentIntents.update(paymentIntentId, { metadata: { finalized: 'true' } });
 
   // Runs after payment is confirmed (not before) so a request that was
-  // always going to be rejected here never wastes a real USPS API call —
-  // and after every cheap, local check above, for the same reason it always
-  // was. Set once verification fails non-blockingly (rate-limited or a
-  // genuine USPS outage/timeout) — after orders are persisted below, this
-  // queues them for automatic re-verification the moment the quota window
-  // resets.
+  // always going to be rejected here never wastes one of the day's address
+  // checks — and after every cheap, local check above, for the same reason.
+  // Set once the address couldn't be checked at all — after orders are
+  // persisted below, this queues them to be checked again later.
   let addressNeedsRetry = false;
   if (fulfillment.method === 'shipping') {
+    // Whatever the outcome, the address saved is the one the customer
+    // confirmed: this check only decides how it is marked.
+    // Set by the address popup once the customer has had three tries: the
+    // order is then taken anyway, marked as having failed the check.
+    const takeAnyway = req.body.fulfillment.acceptUnverifiedAddress === true;
     const result = await validateAddress(fulfillment.shippingAddress);
     if (result.verified === true) {
-      fulfillment.shippingAddress = result.standardized; // more accurate for actual delivery
-      fulfillment.addressVerified = true;
-    } else if (result.reason === 'rejected') {
-      // USPS actively checked and said this address isn't deliverable — the
-      // only case that blocks checkout. A USPS outage/timeout or rate-limit
-      // ('error'/'rate_limited') or no credentials configured (verified ===
-      // null) must never block. Payment already succeeded by this point, so
-      // this refunds it rather than just erroring out with the charge stuck.
-      return refundAndFail(
-        res,
-        paymentIntentId,
-        400,
-        'We couldn\'t verify that shipping address with USPS. Please double-check it and try again.'
-      );
+      // `changed` means Google had to correct part of it, so staff should look.
+      fulfillment.addressVerified = !result.changed;
+    } else if (result.reason === 'rejected' && !takeAnyway) {
+      // The address was checked and is positively wrong — the only case that
+      // blocks checkout. Not being able to check it, or no API key at all
+      // (verified === null), must never block. Payment already succeeded by
+      // this point, so this refunds it rather than just erroring out with the
+      // charge stuck.
+      return refundAndFail(res, paymentIntentId, 400, result.message);
     } else if (result.verified === false) {
-      fulfillment.addressVerified = false; // couldn't be checked; kept as customer entered it
-      addressNeedsRetry = true;
+      fulfillment.addressVerified = false;
+      if (takeAnyway) fulfillment.addressCheckFailed = true;
+      addressNeedsRetry = result.reason === 'error' || result.reason === 'rate_limited';
     }
-    // result.verified === null (no USPS credentials configured) → leave
-    // fulfillment exactly as before, no addressVerified field at all — and
-    // no retry, since there's nothing to retry against.
+    // result.verified === null (checking is switched off) → leave fulfillment
+    // as it is, with no addressVerified field at all.
   }
 
   // Saving the orders is also what makes this payment exactly-once. Their ids
@@ -1196,7 +1183,7 @@ app.get('/api/orders/history', requireAuth, requireActiveCustomer, requireStaff,
   }
 });
 
-const SALES_PERIODS = ['today', 'week', 'month', 'year', 'total'];
+const SALES_PERIODS = ['today', 'day', 'week', 'month', 'year', 'total'];
 
 // Fallback cookie count per sizeLabel, for stored order items that have no
 // physicalCookieUnits of their own (see aggregateSales). Keyed on the
@@ -1207,10 +1194,10 @@ const SALES_PERIODS = ['today', 'week', 'month', 'year', 'total'];
 // their original counts. Anything not listed (buckets, Cozy Rolls) counts 0.
 const SIZE_LABEL_UNITS = { Single: 1, 'Half Dozen': 6, 'Full Dozen': 12, Batch: 24 };
 
-// 'month' and 'year' aren't handled here — they take an explicit year (and,
-// for 'month', a month) rather than always meaning "now"'s period, so each
-// needs its own start *and* end bound rather than fitting this open-ended
-// shape (see the route below).
+// 'day', 'month' and 'year' aren't handled here — they take an explicit date
+// (or year, or year and month) rather than always meaning "now"'s period, so
+// each needs its own start *and* end bound rather than fitting this
+// open-ended shape (see the route below).
 function salesPeriodStart(period, now) {
   const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   switch (period) {
@@ -1299,10 +1286,13 @@ function aggregateSales(orders, externalSales) {
 // month's or year's end), not just "so far" — though for the current
 // month/year that upper bound never actually excludes anything, since no
 // order can exist later than right now anyway.
+//
+// 'day' takes a required ?date=YYYY-MM-DD and covers just that one day —
+// how the Sales page's Today tab looks back at earlier days.
 app.get('/api/sales', requireAuth, requireActiveCustomer, requireStaff, async (req, res) => {
   const period = req.query.period;
   if (!SALES_PERIODS.includes(period)) {
-    return res.status(400).json({ error: 'period must be one of today, week, month, year, total.' });
+    return res.status(400).json({ error: 'period must be one of today, day, week, month, year, total.' });
   }
 
   const now = new Date();
@@ -1310,7 +1300,13 @@ app.get('/api/sales', requireAuth, requireActiveCustomer, requireStaff, async (r
   let periodEnd = null;
   let year;
   let month;
-  if (period === 'month') {
+  if (period === 'day') {
+    periodStart = parseDay(req.query.date);
+    if (!periodStart) {
+      return res.status(400).json({ error: 'date must be a real day written as YYYY-MM-DD.' });
+    }
+    periodEnd = endOfDay(periodStart);
+  } else if (period === 'month') {
     year = req.query.year !== undefined ? Number(req.query.year) : now.getFullYear();
     month = req.query.month !== undefined ? Number(req.query.month) : now.getMonth() + 1;
     if (!Number.isInteger(year) || year < 2000 || year > 2100 || !Number.isInteger(month) || month < 1 || month > 12) {
@@ -1374,6 +1370,7 @@ app.get('/api/sales', requireAuth, requireActiveCustomer, requireStaff, async (r
 
     res.json({
       period,
+      ...(period === 'day' && { date: req.query.date }),
       ...(period === 'month' && { year, month }),
       ...(period === 'year' && { year }),
       ...aggregateSales(orders, externalSales),
@@ -1389,13 +1386,43 @@ app.get('/api/sales', requireAuth, requireActiveCustomer, requireStaff, async (r
 // bare dollar amount — no items/flavors, it only ever affects /api/sales'
 // totalRevenue. createdAt is stamped server-side, not client-supplied, same
 // as every other timestamp in this app.
+//
+// The one thing the client does choose is the day: an optional `date`
+// (YYYY-MM-DD) lets staff add a sale they forgot to enter that day. It can be
+// today or any earlier day, never a future one. A sale for an earlier day is
+// stamped at noon of that day so every period total (that day, its week,
+// month, year, and the overall total) picks it up exactly like one entered on
+// the day, and `recordedAt` keeps when it was really entered. Without a
+// `date`, or with today's, it is stamped right now, as always.
 app.post('/api/sales/external', requireAuth, requireActiveCustomer, requireStaff, async (req, res) => {
   const amount = Number(req.body.amount);
   if (!Number.isFinite(amount) || amount <= 0) {
     return res.status(400).json({ error: 'amount must be a positive number.' });
   }
+  const now = new Date();
+  let createdAt = now;
+  let backdated = false;
+  if (req.body.date !== undefined) {
+    const day = parseDay(req.body.date);
+    if (!day) {
+      return res.status(400).json({ error: 'date must be a real day written as YYYY-MM-DD.' });
+    }
+    const today = startOfToday(now);
+    if (day.getTime() > today.getTime()) {
+      return res.status(400).json({ error: 'date can\'t be in the future.' });
+    }
+    if (day.getTime() < today.getTime()) {
+      createdAt = middayOf(day);
+      backdated = true;
+    }
+  }
   try {
-    const sale = { id: randomUUID(), amount, createdAt: new Date().toISOString() };
+    const sale = {
+      id: randomUUID(),
+      amount,
+      createdAt: createdAt.toISOString(),
+      ...(backdated && { recordedAt: now.toISOString() }),
+    };
     await docClient.send(new PutCommand({ TableName: EXTERNAL_SALES_TABLE, Item: sale }));
     res.json(sale);
   } catch (err) {
@@ -1592,11 +1619,15 @@ app.post(
   }
 );
 
-// The one remaining one-way transition: marking a ready order picked
-// up/delivered. Unlike set-status above, this isn't freely correctable —
-// once an order is completed it leaves Active Orders for Recent Orders and
-// this app has no path back (matches the "until it's completed" boundary
-// on staff's free-editing window).
+// The one remaining one-way transition: marking an order picked up/delivered.
+// A PICKUP order can be marked picked up from any active stage (a customer can
+// turn up before anyone has pressed the earlier buttons). A SHIPPING order must
+// be marked shipped first, because that is where its tracking number is taken.
+// Unlike set-status above, this isn't freely correctable — once an order is
+// completed it leaves Active Orders for Recent Orders and this app has no path
+// back (matches the "until it's completed" boundary on staff's free-editing
+// window). A stage that was skipped gets no timestamp: the timeline only shows
+// what actually happened.
 app.post(
   '/api/orders/:id/complete',
   requireAuth,
@@ -1608,7 +1639,10 @@ app.post(
       if (!order) {
         return res.status(404).json({ error: 'Order not found.' });
       }
-      if (order.status !== 'ready') {
+      if (!ACTIVE_STATUSES.includes(order.status)) {
+        return res.status(400).json({ error: 'This order can no longer be edited.' });
+      }
+      if (order.fulfillment?.method !== 'pickup' && order.status !== 'ready') {
         return res.status(400).json({ error: 'Order must be marked ready before it can be completed.' });
       }
       const completedAt = new Date().toISOString();

@@ -32,6 +32,13 @@ export function buildReceiptEmail({ contact, fulfillment, orders }) {
   } else {
     textLines.push('Shipping to:', ...formatAddressLines(fulfillment.shippingAddress));
     headerHtml.push(`Shipping to:<br>${formatAddressLines(fulfillment.shippingAddress).map(escapeHtml).join('<br>')}`);
+    if (fulfillment.addressCheckFailed) {
+      // Guests have no order history, so this email is where they are reminded.
+      const contactLine =
+        "We couldn't verify your shipping address. Please contact us before your order ships: reply to this email, or message us on Facebook (@cozydoughcookies).";
+      textLines.push(contactLine);
+      headerHtml.push(`<strong>${escapeHtml(contactLine)}</strong>`);
+    }
   }
 
   // Built as one ordered HTML string (not a separate paragraphs array plus a

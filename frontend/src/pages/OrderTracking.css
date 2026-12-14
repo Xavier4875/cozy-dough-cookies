@@ -173,10 +173,18 @@
   margin: 0;
 }
 
+/* A shipping address the check couldn't confirm: boxed so it can't be skimmed past. */
 .order-tracking-unverified-note {
+  background: #fdecea;
+  border: 2px solid #b3261e;
+  border-radius: 8px;
   color: #b3261e;
-  font-size: 0.85rem;
-  margin: 0.35rem 0 0;
+  margin: 0.5rem 0 0;
+  padding: 0.5rem 0.75rem;
+}
+
+.order-tracking-unverified-note strong {
+  display: block;
 }
 
 .order-tracking-stage-value {
@@ -409,7 +417,8 @@
   color: #3d2b1f;
 }
 
-/* The tracking-number popup (shipping orders). Same shell as the status popup,
+/* The tracking-number popup (shipping orders) and the "Mark as Picked Up?" popup
+   (pickup orders), which share these classes. Same shell as the status popup,
    and capped to the visible screen so its buttons stay reachable on a phone
    with the keyboard up (see the popup note in the README). */
 .tracking-number-modal {

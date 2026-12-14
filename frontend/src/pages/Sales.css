@@ -38,6 +38,94 @@
   background: #f4e9d8;
 }
 
+/* The Today tab's row under the tabs' line: "Previous Day" (and "Next Day", on an
+   earlier day) at the left corner, the calendar button and the day's date at the
+   right, directly above the total. */
+.sales-day-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+}
+
+.sales-day-nav {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+}
+
+/* "Previous Day" and (on an earlier day) "Next Day". */
+.sales-day-step-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  border: none;
+  background: none;
+  padding: 0;
+  color: #3d2b1f;
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sales-day-step-btn:hover:not(:disabled) {
+  color: #6b7280;
+}
+
+.sales-day-step-btn:disabled {
+  color: #b3a394;
+  cursor: not-allowed;
+}
+
+.sales-day-picker {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-left: auto;
+}
+
+.sales-day-date {
+  color: #3d2b1f;
+  font-weight: 700;
+}
+
+.sales-calendar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border: 1px solid #d8c3a5;
+  background: #fff;
+  color: #3d2b1f;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.sales-calendar-btn:hover {
+  background: #f4e9d8;
+}
+
+/* The day-picker calendar reuses PickupScheduleModal.css; these are its extras. */
+.sales-calendar-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.pickup-schedule-modal .sales-calendar-title-row h2 {
+  margin: 0;
+}
+
+.sales-calendar-day--today:not(.pickup-schedule-day--selected) {
+  box-shadow: inset 0 0 0 2px #d8c3a5;
+  font-weight: 700;
+}
+
 .sales-month-nav {
   display: flex;
   align-items: center;
@@ -81,36 +169,8 @@
   margin-left: auto;
 }
 
-/* Matches useIsMobile.js's MOBILE_BREAKPOINT_PX. Below this width, "+ Add
-   Sale" and the month/year dropdowns no longer fit on the same row as the
-   tabs/arrows without overflowing, so each stacks onto its own full-width
-   row. */
-@media (max-width: 767px) {
-  .sales-toolbar {
-    flex-wrap: wrap;
-  }
-
-  .sales-tabs {
-    flex-wrap: wrap;
-    row-gap: 0.5rem;
-  }
-
-  .sales-add-btn {
-    width: 100%;
-    margin-bottom: 0;
-  }
-
-  .sales-month-nav {
-    flex-wrap: wrap;
-    justify-content: center;
-  }
-
-  .sales-month-select,
-  .sales-year-select {
-    margin-left: 0;
-    width: 100%;
-  }
-}
+/* (The phone layout is the last block in this file: it has to come after every
+   rule it overrides.) */
 
 .sales-tab {
   padding: 0.5rem 0.1rem;
@@ -241,6 +301,26 @@
   color: #3d2b1f;
 }
 
+/* Which day an added sale is for, when that isn't today. */
+.sales-modal-day {
+  margin: -0.5rem 0 1rem;
+  color: #3d2b1f;
+  font-size: 0.9rem;
+  font-weight: 700;
+}
+
+.sales-modal-confirm-text {
+  margin: 0;
+  color: #3d2b1f;
+  font-size: 1rem;
+}
+
+.sales-modal-confirm-note {
+  margin: 0.5rem 0 0;
+  color: #6b7280;
+  font-size: 0.85rem;
+}
+
 .sales-modal-error {
   color: #b3261e;
   font-size: 0.85rem;
@@ -286,4 +366,106 @@
 .sales-modal-submit-btn:disabled {
   background: #b3a394;
   cursor: not-allowed;
+}
+
+/* The phone layout. The width matches useIsMobile.js's MOBILE_BREAKPOINT_PX.
+   Everything is laid out top to bottom with nothing left dangling on a row of
+   its own:
+     - the five tabs share one row, with the line right under them;
+     - "+ Add Sale" is a full-width button under that line;
+     - the Today tab's day row has Previous Day / Next Day at its two ends and,
+       under them, the date with its calendar button at the right;
+     - the Monthly and Yearly pickers put the arrows and month on one row and
+       the dropdowns side by side under it. */
+@media (max-width: 767px) {
+  .sales-page > * {
+    margin-bottom: 1rem;
+  }
+
+  .sales-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.9rem;
+    border-bottom: none;
+  }
+
+  .sales-tabs {
+    justify-content: space-between;
+    gap: 0.25rem;
+    border-bottom: 2px solid #eee;
+  }
+
+  .sales-tab {
+    font-size: 0.95rem;
+  }
+
+  .sales-add-btn {
+    width: 100%;
+    margin-bottom: 0;
+    padding: 0.65rem 0.9rem;
+    font-size: 0.95rem;
+  }
+
+  .sales-day-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.5rem;
+  }
+
+  .sales-day-nav {
+    justify-content: space-between;
+  }
+
+  .sales-day-step-btn {
+    padding: 0.35rem 0;
+    font-size: 0.9rem;
+  }
+
+  .sales-day-picker {
+    flex-direction: row-reverse;
+    justify-content: space-between;
+    margin-left: 0;
+  }
+
+  .sales-day-date {
+    font-size: 1.05rem;
+  }
+
+  .sales-month-nav {
+    flex-wrap: wrap;
+  }
+
+  .sales-month-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 1.25rem;
+  }
+
+  .sales-month-nav .sales-month-select,
+  .sales-month-nav .sales-year-select {
+    flex: 1 1 45%;
+    min-width: 0;
+    margin-left: 0;
+  }
+
+  .sales-month-nav .sales-year-select--push-right {
+    flex-basis: 100%;
+  }
+
+  .sales-dropdown {
+    margin-top: 1.5rem;
+  }
+
+  /* The day calendar's title and year dropdown share one row. */
+  .pickup-schedule-modal .sales-calendar-title-row h2 {
+    font-size: 1.25rem;
+    white-space: nowrap;
+  }
+}
+
+/* Very narrow phones: a little smaller so the five tabs still fit on one row. */
+@media (max-width: 360px) {
+  .sales-tab {
+    font-size: 0.85rem;
+  }
 }

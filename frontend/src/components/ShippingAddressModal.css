@@ -66,6 +66,15 @@
   margin: 1rem 0 0.75rem;
 }
 
+/* Google's text credit: its own font, a gray it allows, 12px or larger, on one line. */
+.shipping-address-attribution {
+  font-family: Roboto, sans-serif;
+  color: #5e5e5e;
+  font-size: 0.8rem;
+  margin: -0.5rem 0 0.75rem;
+  white-space: nowrap;
+}
+
 .shipping-address-unverified {
   color: #b3261e;
   font-size: 0.9rem;

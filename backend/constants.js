@@ -33,9 +33,9 @@ export const UNITS_PER_SIZE = { single: 1, half_dozen: 6, full_dozen: 12, batch:
 // more: it is the price of a standard half dozen ($12.00 normally, $10.00 during the Christmas
 // Sale), worked out by minimumOrderSubtotal() in checkout/rules.js.
 
-// USPS/IP rate limiting defaults (env-overridable at each call site)
-export const USPS_RATE_LIMIT_MAX_CALLS_DEFAULT = 60;
-export const USPS_RATE_LIMIT_WINDOW_MS_DEFAULT = 60 * 60 * 1000;
+// Address-check limit defaults (env-overridable at each call site): a shop-wide daily cap, which
+// keeps a month of checks inside Google's 5,000 free, and a per-IP hourly limit on the popup's.
+export const ADDRESS_CHECK_DAILY_LIMIT_DEFAULT = 150;
 export const IP_RATE_LIMIT_MAX_CALLS_DEFAULT = 10;
 export const IP_RATE_LIMIT_WINDOW_MS_DEFAULT = 60 * 60 * 1000;
 

@@ -21,6 +21,7 @@ import {
   requestOrderRefund,
   applyRefundToOrder,
 } from '../orderRefund.js';
+import { isAddressUnverified } from '../unverifiedAddress.js';
 import './OrderTracking.css';
 
 // Time-slot options for the staff pickup-time edit form — same grid-of-
@@ -293,15 +294,14 @@ function PickupTimeCell({
   );
 }
 
-// The modal behind "Change Order Status" — lists the three freely-correctable
-// stages (forward or backward), pre-highlighting whichever comes right after
-// the order's current one as a "Suggested" default. Every option stays
-// clickable regardless (staff can pick any of them, not just the suggestion);
-// clicking one applies it immediately and closes the modal, same single-click
-// convention as every other staff action in this file.
-function ChangeStatusModal({ status, labels, isSaving, error, onSelect, onClose }) {
-  const currentIndex = ACTIVE_STAGES.indexOf(status);
-  const nextStage = ACTIVE_STAGES[currentIndex + 1];
+// The modal behind "Change Order Status" — lists the freely-correctable stages
+// (forward or backward), plus "Picked Up" for a pickup order, pre-highlighting
+// whichever comes right after the order's current one as a "Suggested" default.
+// Every option stays clickable regardless (staff can pick any of them, not just
+// the suggestion). A stage applies immediately and closes the modal; "Picked
+// Up" (and "Shipped", which needs a tracking number) opens its own popup first.
+function ChangeStatusModal({ status, stages, labels, isSaving, error, onSelect, onClose }) {
+  const nextStage = stages[stages.indexOf(status) + 1];
 
   return (
     <div className="change-status-overlay" onClick={onClose}>
@@ -309,7 +309,7 @@ function ChangeStatusModal({ status, labels, isSaving, error, onSelect, onClose 
         <h2>Change Order Status</h2>
         {error && <p className="order-tracking-action-error">{error}</p>}
         <div className="change-status-options">
-          {ACTIVE_STAGES.map((stage) => (
+          {stages.map((stage) => (
             <button
               key={stage}
               type="button"
@@ -386,6 +386,46 @@ function TrackingNumberModal({ current, isShipped, isSaving, error, onSubmit, on
   );
 }
 
+// The last check before a pickup order is marked Picked Up. That is one-way (the
+// order leaves Active Orders and the customer is emailed), so nothing is saved
+// until the button here is pressed. It names the order so the wrong one is easy
+// to spot, and says so when the order was never marked Ready for Pickup.
+function PickedUpModal({ order, isSaving, error, onConfirm, onClose }) {
+  const setLabel = orderSetLabel(order);
+  return (
+    <div className="change-status-overlay" onClick={isSaving ? undefined : onClose}>
+      <div className="change-status-modal tracking-number-modal" onClick={(e) => e.stopPropagation()}>
+        <h2>Mark as Picked Up?</h2>
+        <p>
+          <strong>
+            {order.contact.firstName} {order.contact.lastName}
+          </strong>
+          {setLabel && ` — ${setLabel}`}
+          <br />
+          {order.items.map((item) => `${item.flavor} (${sizeLabelWithMarker(item)}) × ${item.qty}`).join(', ')}
+          <br />${order.total.toFixed(2)}
+        </p>
+        {order.status !== 'ready' && (
+          <p>
+            This order is still marked <strong>{STAGE_LABELS.pickup[order.status]}</strong>, not{' '}
+            {STAGE_LABELS.pickup.ready}.
+          </p>
+        )}
+        <p>The customer will be emailed that it was picked up. This can&apos;t be undone.</p>
+        {error && <p className="order-tracking-action-error">{error}</p>}
+        <div className="tracking-number-actions">
+          <button type="button" onClick={onClose} disabled={isSaving}>
+            Cancel
+          </button>
+          <button type="button" className="order-tracking-save-btn" onClick={onConfirm} disabled={isSaving}>
+            {isSaving ? 'Saving…' : 'Yes, picked up'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // The saved number, linked to USPS. Shown on shipped shipping orders.
 function TrackingLine({ trackingNumber }) {
   return (
@@ -401,11 +441,12 @@ function TrackingLine({ trackingNumber }) {
 // The general stage control, shared by both fulfillment methods: a badge
 // showing the current stage, and a single "Change Order Status" button that
 // opens ChangeStatusModal — the recovery path for misclicks (undoing an
-// accidental Confirm is just picking "Placed" there). Once an order reaches
-// 'ready', a separate, distinctly-styled button appears for the one
-// remaining one-way action: marking it Picked Up/Delivered, which completes
-// the order and ends this free-editing window. That action stays outside
-// the modal on purpose — it's not one of the freely-correctable stages.
+// accidental Confirm is just picking "Placed" there). Marking an order Picked
+// Up/Delivered is the one-way action that completes it and ends this
+// free-editing window. A pickup order can be marked Picked Up at any time: from
+// the status modal, or from the green button that appears once it is 'ready'.
+// Either way PickedUpModal asks first. A shipping order can only be marked
+// Delivered once it is shipped, from the green button.
 // Marking a SHIPPING order as shipped goes through TrackingNumberModal first:
 // picking "Shipped" only opens it, and the status changes when the number is sent.
 function OrderStatusCell({ order, method, readOnly, isSaving, error, onSetStatus, onComplete, onClearError }) {
@@ -413,7 +454,9 @@ function OrderStatusCell({ order, method, readOnly, isSaving, error, onSetStatus
   const labels = STAGE_LABELS[method];
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isTrackingOpen, setIsTrackingOpen] = useState(false);
+  const [isPickedUpOpen, setIsPickedUpOpen] = useState(false);
   const isShipping = method === 'shipping';
+  const isPickup = method === 'pickup';
 
   if (readOnly) {
     return (
@@ -435,9 +478,21 @@ function OrderStatusCell({ order, method, readOnly, isSaving, error, onSetStatus
     setIsTrackingOpen(false);
   }
 
+  function openPickedUp() {
+    onClearError();
+    setIsPickedUpOpen(true);
+  }
+
+  function closePickedUp() {
+    onClearError();
+    setIsPickedUpOpen(false);
+  }
+
   return (
     <>
-      {error && !isModalOpen && !isTrackingOpen && <p className="order-tracking-action-error">{error}</p>}
+      {error && !isModalOpen && !isTrackingOpen && !isPickedUpOpen && (
+        <p className="order-tracking-action-error">{error}</p>
+      )}
       <div className="order-tracking-status-row">
         <StatusBadge status={status} label={labels[status]} />
         <button type="button" onClick={() => setIsModalOpen(true)} disabled={isSaving}>
@@ -447,7 +502,12 @@ function OrderStatusCell({ order, method, readOnly, isSaving, error, onSetStatus
       {isShipping && order.trackingNumber && <TrackingLine trackingNumber={order.trackingNumber} />}
       {status === 'ready' && (
         <div className="order-tracking-stage-actions">
-          <button type="button" className="order-tracking-confirm-btn" onClick={onComplete} disabled={isSaving}>
+          <button
+            type="button"
+            className="order-tracking-confirm-btn"
+            onClick={isPickup ? openPickedUp : onComplete}
+            disabled={isSaving}
+          >
             {isSaving ? 'Saving…' : labels.completed}
           </button>
           {isShipping && (
@@ -460,15 +520,29 @@ function OrderStatusCell({ order, method, readOnly, isSaving, error, onSetStatus
       {isModalOpen && (
         <ChangeStatusModal
           status={status}
+          stages={isPickup ? [...ACTIVE_STAGES, 'completed'] : ACTIVE_STAGES}
           labels={labels}
           isSaving={isSaving}
           error={error}
           onSelect={(stage) => {
             setIsModalOpen(false);
-            if (isShipping && stage === 'ready') openTracking();
+            if (stage === 'completed') openPickedUp();
+            else if (isShipping && stage === 'ready') openTracking();
             else onSetStatus(stage);
           }}
           onClose={() => setIsModalOpen(false)}
+        />
+      )}
+      {isPickedUpOpen && (
+        <PickedUpModal
+          order={order}
+          isSaving={isSaving}
+          error={error}
+          onConfirm={async () => {
+            // Stays open, showing the reason, if the server refuses it.
+            if (await onComplete()) setIsPickedUpOpen(false);
+          }}
+          onClose={closePickedUp}
         />
       )}
       {isTrackingOpen && (
@@ -876,9 +950,19 @@ function OrderTable({ order, pickupCellProps = {}, statusCellProps = {}, readOnl
               <th>Shipping Address</th>
               <td>
                 {formatShippingAddress(order.fulfillment.shippingAddress)}
-                {order.fulfillment.addressVerified === false && (
-                  <p className="order-tracking-unverified-note">
-                    Address could not be verified — please double-check it's correct.
+                {isAddressUnverified(order) && (
+                  <p className="order-tracking-unverified-note" role="status">
+                    {order.fulfillment.addressCheckFailed ? (
+                      <>
+                        <strong>⚠ Address failed the check</strong>
+                        Confirm it with the customer before shipping.
+                      </>
+                    ) : (
+                      <>
+                        <strong>⚠ Address not verified yet</strong>
+                        Check it before shipping.
+                      </>
+                    )}
                   </p>
                 )}
               </td>
@@ -1230,10 +1314,11 @@ function OrderTracking() {
     }
   }
 
-  // The one remaining one-way action — marking a ready order picked
-  // up/delivered. It leaves Active Orders immediately, unless another order from
-  // the same checkout is still open: then it stays beside it, marked done (see
+  // The one remaining one-way action — marking an order picked up/delivered. It
+  // leaves Active Orders immediately, unless another order from the same
+  // checkout is still open: then it stays beside it, marked done (see
   // openOrderSets). It shows up under Recent Orders next time that tab is opened.
+  // Returns true if the server saved it, so the Picked Up popup knows to close.
   async function handleComplete(orderId) {
     setSavingOrderId(orderId);
     setErrorsByOrderId((prev) => ({ ...prev, [orderId]: '' }));
@@ -1246,12 +1331,14 @@ function OrderTracking() {
       const data = await res.json();
       if (!res.ok) {
         setErrorsByOrderId((prev) => ({ ...prev, [orderId]: data.error || 'Failed to complete order.' }));
-        return;
+        return false;
       }
       setActiveOrders((prev) => prev.map((o) => (o.orderId === orderId ? { ...o, ...data } : o)));
       setRecentOrdersFetched(false);
+      return true;
     } catch {
       setErrorsByOrderId((prev) => ({ ...prev, [orderId]: 'Failed to complete order.' }));
+      return false;
     } finally {
       setSavingOrderId(null);
     }

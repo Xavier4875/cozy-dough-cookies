@@ -93,6 +93,19 @@ function Policy() {
         <h2>Shipping</h2>
         <ul>
           <li>We ship via USPS to all 50 states, D.C., and U.S. territories.</li>
+          {/* Google's terms require this notice and both links. */}
+          <li>
+            We check shipping addresses with <span translate="no">Google Maps</span>. Using that feature is subject to
+            the{' '}
+            <a href="https://maps.google.com/help/terms_maps/" target="_blank" rel="noreferrer">
+              Google Maps/Google Earth Additional Terms of Service
+            </a>{' '}
+            and the{' '}
+            <a href="https://policies.google.com/privacy" target="_blank" rel="noreferrer">
+              Google Privacy Policy
+            </a>
+            .
+          </li>
           <li>Flat shipping fee: $24 for orders up to 36 cookies, $30 for larger orders.</li>
           <li>
             Temperature-controlled items and items marked &ldquo;Pickup Only&rdquo; can&apos;t be

@@ -4,6 +4,7 @@ import { sizeLabelWithMarker, isRewardItem, itemPriceText } from '../constants.j
 import { isRefundedAfterPickup } from '../orderRefund.js';
 import { uspsTrackingUrl } from '../tracking.js';
 import { groupIntoOrderSets, isOpenSet, orderSetLabel } from '../orderSets.js';
+import { isAddressUnverified } from '../unverifiedAddress.js';
 import './OrderHistoryList.css';
 
 function formatOrderDate(isoString) {
@@ -155,9 +156,11 @@ function OrderCard({ order }) {
           </a>
         </p>
       )}
-      {order.fulfillment?.addressVerified === false && (
+      {isAddressUnverified(order) && (
         <p className="receipt-order-pickup">
-          Address could not be verified — please double-check it's correct.
+          {order.fulfillment.addressCheckFailed
+            ? "We couldn't verify this address — please contact us before your order ships."
+            : "Address not verified yet — please double-check it's correct."}
         </p>
       )}
       {order.shippingFee !== undefined && (

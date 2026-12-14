@@ -1,4 +1,4 @@
-import { envNumber } from '../shipping/usps.js';
+import { envNumber } from '../env.js';
 import {
   EMAIL_VERIFICATION_RATE_LIMIT_MAX_CALLS_DEFAULT,
   EMAIL_VERIFICATION_RATE_LIMIT_WINDOW_MS_DEFAULT,

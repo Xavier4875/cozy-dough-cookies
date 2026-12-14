@@ -9,7 +9,7 @@
 // Keep each `it` a single check of one rule (several assertions are fine) and
 // avoid loops that create tests, so the summary's test count stays meaningful.
 
-import { describe, it, mock } from 'node:test';
+import { describe, it, mock, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { Cookie, SALE, isDietaryRestrictedType, dietaryMarker } from '../models/Cookie.js';
@@ -36,6 +36,9 @@ import { normalizeTrackingNumber } from '../shipping/tracking.js';
 import { buildFreeOrderRecords, CHECKOUT_KEY_RE } from '../checkout/freeCheckout.js';
 import { orderSetFields, missingSetMemberIds } from '../checkout/orderSet.js';
 import { groupIntoOrderSets, openOrderSets, orderSetLabel } from '../../frontend/src/orderSets.js';
+import { parseDay, endOfDay, startOfToday, middayOf } from '../sales/day.js';
+import { toDateKey, parseDateKey, shiftDateKey, todayKey } from '../../frontend/src/dateKeys.js';
+import { isAddressUnverified } from '../../frontend/src/unverifiedAddress.js';
 // A plain helper from the website's code (no React, no imports), tested here with the rest.
 import { buildBillingDetails } from '../../frontend/src/stripe/billingDetails.js';
 import { PAYMENT_ELEMENT_OPTIONS } from '../../frontend/src/stripe/paymentElementOptions.js';
@@ -78,11 +81,15 @@ for (const name of [
   'EMAIL_VERIFICATION_RATE_LIMIT_WINDOW_MS',
   'IP_RATE_LIMIT_MAX_CALLS',
   'IP_RATE_LIMIT_WINDOW_MS',
+  'GOOGLE_ADDRESS_VALIDATION_API_KEY',
+  'GOOGLE_ADDRESS_VALIDATION_URL',
+  'GOOGLE_ADDRESS_DAILY_LIMIT',
 ]) {
   delete process.env[name];
 }
 const { checkEmailSendRateLimit } = await import('../email/rateLimit.js');
 const { checkIpRateLimit } = await import('../shipping/ipRateLimit.js');
+const { validateAddress } = await import('../shipping/addressCheck.js');
 const { parseAddressList, fromHeader, staffRecipients } = await import('../email/ses.js');
 
 // ---------------------------------------------------------------------------
@@ -726,6 +733,16 @@ describe('Receipt email', () => {
     assert.equal(/Shipping to/.test(email.text), false);
   });
 
+  it('asks the customer to get in touch only when their shipping address failed the check', () => {
+    const shipping = { method: 'shipping', shippingAddress: { line1: '1 Main St', city: 'Omaha', state: 'NE', zip: '68102' } };
+    const receipt = (fulfillment) => buildReceiptEmail({ contact: CONTACT, fulfillment, orders: [savedOrder({ fulfillment })] });
+    const failed = receipt({ ...shipping, addressVerified: false, addressCheckFailed: true });
+    assert.match(failed.text, /couldn't verify your shipping address\. Please contact us/);
+    assert.match(failed.html, /Please contact us before your order ships/);
+    // Merely unchecked (an outage, the daily limit) says nothing to the customer here.
+    assert.doesNotMatch(receipt({ ...shipping, addressVerified: false }).text, /contact us/);
+  });
+
   it('shows the shipping address and fee on a shipped order, and never lets a name inject HTML', () => {
     const email = buildReceiptEmail({
       contact: { ...CONTACT, firstName: '<script>alert(1)</script>' },
@@ -961,7 +978,7 @@ describe('Rate limits', () => {
     }
   });
 
-  it('turns away an IP address that makes too many checkout requests, but not other addresses', () => {
+  it('turns away an IP address that makes too many address checks, but not other addresses', () => {
     const ip = `203.0.113.${Math.floor(Math.random() * 200) + 1}`;
     for (let i = 0; i < IP_RATE_LIMIT_MAX_CALLS_DEFAULT; i++) {
       assert.equal(checkIpRateLimit(ip), true, `request ${i + 1} should be allowed`);
@@ -976,6 +993,164 @@ describe('Rate limits', () => {
     } finally {
       mock.timers.reset();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Shipping address check (shipping/addressCheck.js), against a stand-in for Google
+// ---------------------------------------------------------------------------
+
+describe('Shipping address check', () => {
+  const HOME = { line1: '1600 Main St', line2: '', city: 'Omaha', state: 'NE', zip: '68102' };
+  const staffBefore = process.env.STAFF_NOTIFICATION_EMAIL;
+  let calls; // what was sent to "Google"
+  let reply; // what it answers next: { body, status }, or an Error to throw
+
+  const googleSays = (body, status = 200) => {
+    reply = { body, status };
+  };
+  // An answer in the shape Google's reference describes.
+  const answer = (dpvConfirmation, { verdict = {}, unresolvedTokens } = {}) => ({
+    result: {
+      verdict,
+      address: {
+        postalAddress: { addressLines: ['1600 Main Street'], locality: 'Omaha', administrativeArea: 'NE', postalCode: '68102-1234' },
+        ...(unresolvedTokens && { unresolvedTokens }),
+      },
+      ...(dpvConfirmation && { uspsData: { dpvConfirmation } }),
+    },
+  });
+
+  beforeEach(() => {
+    calls = [];
+    googleSays(answer('Y'));
+    process.env.GOOGLE_ADDRESS_VALIDATION_API_KEY = 'test-key';
+    process.env.STAFF_NOTIFICATION_EMAIL = ''; // failures must not try to email anyone
+    mock.method(console, 'error', () => {});
+    mock.method(globalThis, 'fetch', async (url, options) => {
+      calls.push({ url, options });
+      if (reply instanceof Error) throw reply;
+      return new Response(JSON.stringify(reply.body), { status: reply.status });
+    });
+  });
+  afterEach(() => {
+    mock.restoreAll();
+    delete process.env.GOOGLE_ADDRESS_VALIDATION_API_KEY;
+    delete process.env.GOOGLE_ADDRESS_DAILY_LIMIT;
+    if (staffBefore === undefined) delete process.env.STAFF_NOTIFICATION_EMAIL;
+    else process.env.STAFF_NOTIFICATION_EMAIL = staffBefore;
+  });
+
+  it('is switched off without an API key', async () => {
+    delete process.env.GOOGLE_ADDRESS_VALIDATION_API_KEY;
+    assert.deepEqual(await validateAddress(HOME), { verified: null });
+    assert.equal(calls.length, 0);
+  });
+
+  it('sends the key in a header, never in the URL, and asks about the address as typed', async () => {
+    await validateAddress(HOME);
+    const [{ url, options }] = calls;
+    assert.equal(url, 'https://addressvalidation.googleapis.com/v1:validateAddress');
+    assert.equal(options.method, 'POST');
+    assert.equal(options.headers['x-goog-api-key'], 'test-key');
+    assert.deepEqual(JSON.parse(options.body), {
+      address: { regionCode: 'US', addressLines: ['1600 Main St'], locality: 'Omaha', administrativeArea: 'NE', postalCode: '68102' },
+    });
+    await validateAddress({ ...HOME, state: 'pr', line2: 'Apt 2' });
+    const second = JSON.parse(calls[1].options.body).address;
+    assert.equal(second.regionCode, 'PR');
+    assert.deepEqual(second.addressLines, ['1600 Main St', 'Apt 2']);
+  });
+
+  it("confirms a deliverable address in Google's form, and says when Google had to correct it", async () => {
+    assert.deepEqual(await validateAddress(HOME), {
+      verified: true,
+      changed: false,
+      standardized: { line1: '1600 Main Street', line2: '', city: 'Omaha', state: 'NE', zip: '68102-1234' },
+    });
+    googleSays(answer('Y', { verdict: { hasReplacedComponents: true } }));
+    assert.equal((await validateAddress(HOME)).changed, true);
+  });
+
+  it('keeps what the customer typed when Google could not place some of it', async () => {
+    googleSays(answer('Y', { unresolvedTokens: ['blue door'] }));
+    assert.deepEqual((await validateAddress({ ...HOME, line2: 'blue door' })).standardized, { ...HOME, line2: 'blue door' });
+  });
+
+  it('turns back an address that does not exist, and asks for a missing apartment number', async () => {
+    googleSays(answer('N'));
+    let r = await validateAddress(HOME);
+    assert.equal(r.reason, 'rejected');
+    assert.match(r.message, /double-check/);
+    googleSays(answer('D'));
+    r = await validateAddress(HOME);
+    assert.equal(r.reason, 'rejected');
+    assert.match(r.message, /apartment, suite or unit number/);
+  });
+
+  it('asks the customer to check a unit number USPS does not know, without refusing it', async () => {
+    googleSays(answer('S'));
+    assert.deepEqual(await validateAddress(HOME), { verified: false, reason: 'unconfirmed', problem: 'unit' });
+  });
+
+  it('without an answer from USPS, only turns back what Google itself says is wrong', async () => {
+    googleSays(answer(undefined, { verdict: { possibleNextAction: 'CONFIRM' } }));
+    assert.deepEqual(await validateAddress(HOME), { verified: false, reason: 'unconfirmed' });
+    googleSays(answer(undefined, { verdict: { possibleNextAction: 'FIX' } }));
+    assert.equal((await validateAddress(HOME)).reason, 'rejected');
+    googleSays(answer(undefined, { verdict: { validationGranularity: 'OTHER' } }));
+    assert.equal((await validateAddress(HOME)).reason, 'rejected');
+  });
+
+  it('does not ask about territories Google does not cover', async () => {
+    for (const state of ['GU', 'VI', 'AS', 'MP']) {
+      assert.deepEqual(await validateAddress({ ...HOME, state }), { verified: false, reason: 'unconfirmed' });
+    }
+    assert.equal(calls.length, 0);
+  });
+
+  it('never blocks when Google refuses, cannot be reached, or USPS stops answering', async () => {
+    googleSays({ error: { message: 'Billing has not been enabled.' } }, 403);
+    assert.deepEqual(await validateAddress(HOME), { verified: false, reason: 'error' });
+    googleSays({ error: { message: 'Quota exceeded.' } }, 429);
+    assert.deepEqual(await validateAddress(HOME), { verified: false, reason: 'error' });
+    reply = new TypeError('fetch failed');
+    assert.deepEqual(await validateAddress(HOME), { verified: false, reason: 'error' });
+    googleSays({ result: { uspsData: { errorMessage: 'artificially created address' } } });
+    assert.deepEqual(await validateAddress(HOME), { verified: false, reason: 'unconfirmed' });
+  });
+
+  it('stops at the daily cap without calling Google, and starts again the next day', async () => {
+    const fresh = await import('../shipping/addressCheck.js?daily-cap'); // its own count
+    process.env.GOOGLE_ADDRESS_DAILY_LIMIT = '2';
+    assert.equal((await fresh.validateAddress(HOME)).verified, true);
+    assert.equal((await fresh.validateAddress(HOME)).verified, true);
+    assert.deepEqual(await fresh.validateAddress(HOME), { verified: false, reason: 'rate_limited' });
+    assert.equal(calls.length, 2);
+    const wait = fresh.getRetryAt() - Date.now();
+    assert.ok(wait > 23 * 3600e3 && wait <= 24 * 3600e3, `retries when the day is over: ${wait}`);
+    const tomorrow = Date.now() + 24 * 3600e3;
+    mock.method(Date, 'now', () => tomorrow);
+    assert.equal((await fresh.validateAddress(HOME)).verified, true);
+  });
+
+});
+
+describe('Unverified address warning (frontend/src/unverifiedAddress.js)', () => {
+  const order = (status, fulfillment = { method: 'shipping', addressVerified: false }) => ({ status, fulfillment });
+
+  it('shows until the order is marked Shipped, and not after', () => {
+    assert.equal(isAddressUnverified(order('placed')), true);
+    assert.equal(isAddressUnverified(order('confirmed')), true);
+    // 'ready' is what "Shipped" is stored as, 'completed' is "Delivered".
+    for (const status of ['ready', 'completed', 'canceled']) assert.equal(isAddressUnverified(order(status)), false, status);
+  });
+
+  it('never shows for a verified address, an unchecked one, or a pickup order', () => {
+    assert.equal(isAddressUnverified(order('placed', { method: 'shipping', addressVerified: true })), false);
+    assert.equal(isAddressUnverified(order('placed', { method: 'shipping' })), false);
+    assert.equal(isAddressUnverified(order('placed', { method: 'pickup' })), false);
+    assert.equal(isAddressUnverified({ status: 'placed' }), false);
   });
 });
 
@@ -1189,6 +1364,55 @@ describe('Orders placed together', () => {
     const open = openOrderSets([member(0, 'completed'), member(1, 'ready'), member(2, 'canceled')]);
     assert.deepEqual(shape(open), [['a', 'b', 'c']]);
     assert.deepEqual(openOrderSets([member(0, 'completed'), member(1, 'canceled'), alone('x', 'completed')]), []);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Single days on the Sales page (sales/day.js on the server, frontend/src/dateKeys.js in the browser)
+// ---------------------------------------------------------------------------
+
+describe('Days on the Sales page', () => {
+  it('reads a real YYYY-MM-DD day as that day\'s midnight', () => {
+    const day = parseDay('2026-12-07');
+    assert.deepEqual([day.getFullYear(), day.getMonth(), day.getDate(), day.getHours(), day.getMinutes()], [2026, 11, 7, 0, 0]);
+    assert.ok(parseDay('2028-02-29'), 'a leap day is real');
+  });
+
+  it('refuses anything that is not a real day written that way', () => {
+    for (const bad of ['2026-02-30', '2027-02-29', '2026-13-01', '2026-00-10', '2026-12-00', '2026-1-5', '12/07/2026', '2026-12-07T10:00', ' 2026-12-07', 'yesterday', '', '1999-12-31', '2101-01-01']) {
+      assert.equal(parseDay(bad), null, `"${bad}" should be refused`);
+    }
+    for (const bad of [undefined, null, 20261207, ['2026-12-07'], {}]) {
+      assert.equal(parseDay(bad), null);
+    }
+  });
+
+  it('knows where a day ends, including at the end of a month and a year', () => {
+    assert.equal(toDateKey(endOfDay(parseDay('2026-12-07'))), '2026-12-08');
+    assert.equal(toDateKey(endOfDay(parseDay('2026-02-28'))), '2026-03-01');
+    assert.equal(toDateKey(endOfDay(parseDay('2026-12-31'))), '2027-01-01');
+  });
+
+  it('stamps an added sale at noon of its day, and finds today\'s midnight from any time of day', () => {
+    const noon = middayOf(parseDay('2026-12-07'));
+    assert.deepEqual([noon.getDate(), noon.getHours(), noon.getMinutes()], [7, 12, 0]);
+    const lateTonight = new Date(2026, 11, 7, 23, 59, 30);
+    assert.equal(startOfToday(lateTonight).getTime(), new Date(2026, 11, 7).getTime());
+  });
+
+  it('writes a browser date as a day key and back', () => {
+    assert.equal(toDateKey(new Date(2026, 0, 5, 23, 59)), '2026-01-05');
+    assert.equal(toDateKey(parseDateKey('2026-12-07')), '2026-12-07');
+    assert.match(todayKey(), /^\d{4}-\d{2}-\d{2}$/);
+  });
+
+  it('steps a day key back and forward across month, year and leap-day ends', () => {
+    assert.equal(shiftDateKey('2026-12-01', -1), '2026-11-30');
+    assert.equal(shiftDateKey('2026-01-01', -1), '2025-12-31');
+    assert.equal(shiftDateKey('2028-03-01', -1), '2028-02-29');
+    assert.equal(shiftDateKey('2026-03-08', -1), '2026-03-07'); // the day the clocks go forward in the US
+    assert.equal(shiftDateKey('2026-11-02', -1), '2026-11-01'); // the day they go back
+    assert.equal(shiftDateKey('2026-12-31', 1), '2027-01-01');
   });
 });
 

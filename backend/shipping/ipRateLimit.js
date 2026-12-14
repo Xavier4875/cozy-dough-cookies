@@ -1,11 +1,12 @@
-import { envNumber } from './usps.js';
+import { envNumber } from '../env.js';
 import { IP_RATE_LIMIT_MAX_CALLS_DEFAULT, IP_RATE_LIMIT_WINDOW_MS_DEFAULT } from '../constants.js';
 
-// Per-IP spam protection for the shipping checkout path specifically. This
-// is deliberately different from usps.js's global quota limiter: that one
-// stays non-blocking (a shared resource shouldn't punish innocent customers
-// when it runs low), but a single IP hammering this endpoint should actually
-// be turned away — that's the whole point of spam protection.
+// Per-IP spam protection for the address popup's checks. This is deliberately
+// different from addressCheck.js's daily cap: that one stays non-blocking (a
+// shared resource shouldn't punish innocent customers when it runs low), but a
+// single IP hammering the check should actually be turned away — that's the
+// whole point of spam protection. Never apply it to checkout, which happens
+// after the card is charged.
 const WINDOW_MS = envNumber('IP_RATE_LIMIT_WINDOW_MS', IP_RATE_LIMIT_WINDOW_MS_DEFAULT);
 const MAX_CALLS = envNumber('IP_RATE_LIMIT_MAX_CALLS', IP_RATE_LIMIT_MAX_CALLS_DEFAULT);
 // How often to sweep out stale entries, so an IP that never comes back
